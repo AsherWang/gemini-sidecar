@@ -1,0 +1,71 @@
+# AGENTS.md — Gemini Sidecar 协作与演进上下文
+
+> **会话接力契约**：本文件是跨 AI 会话的单一事实源（Single Source of Truth）。新会话开始时先读本文件，无需向用户重复询问项目背景；**每次完成新特性、架构调整或发版后，必须在同一笔提交中同步更新底部的「当前进度」与「下一步待办」**。
+
+## 1. 项目定位与核心机制
+
+`gemini-sidecar` 是面向 Windows 官方 Gemini 桌面端的开源（MIT）系统托盘伴侣应用（**Tauri v2 + 100% Rust 后端 + Vue 3 / TypeScript / Vite 6 前端**）：
+- **解决痛点**：官方 Windows Gemini 桌面端沙箱未开放本地 `stdio` MCP、每次联网命令均弹审批框、`RequiresNetworkAccess: false` 阻断 `127.0.0.1` 回环端口、跨轮次孙子进程（`vite`/`esbuild`/`chromium`）残留锁端口、缺少 `fnm`/`nvm`/`pnpm`/`cargo`/`uvx` 环境变量及本地代理（`127.0.0.1:10808`）分流能力。
+- **零隧道 IPC 架构**：启动时自动扫描 `%USERPROFILE%\.gemini\users\*` 并注入零依赖客户端 `sidecar/gsc.ps1`；Gemini 沙箱在 `RequiresNetworkAccess: false`（零弹窗）下通过 NTFS 原子文件队列与宿主机常驻 Sidecar 通信，多模态 `image/*` Base64 与 `>32KB` 大文本自动落盘至 `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\`。
+
+## 2. 常用构建、校验与发版命令
+
+```powershell
+# 前端类型检查 + Vite 生产打包（每次改前端必跑）
+pnpm run build
+
+# Rust 后端编译校验与单元测试（每次改 src-tauri/ 必跑，目录：src-tauri/）
+cargo check
+cargo test --lib
+
+# 重新生成全尺寸互补镂空圆形图标（PNG / 多帧 32-bit ICO / SVG）
+node scripts/generate-icons.mjs
+```
+
+- **Gemini 桌面端自举开发约定**：若当前会话运行在 Windows Gemini 桌面端且本机 Sidecar 已常驻，统一通过 `& "$env:HOME\sidecar\gsc.ps1" call core-devserver run_task`（设置 `RequiresNetworkAccess: false`；`cargo` 拉取新依赖时传 `useProxy: true`）在宿主机执行 `pnpm` / `cargo` / `git` / `node`，全程零网络确认弹窗。
+- **版本发布流程**：同步修改 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处 `version` → 提交推送 `main` → 打标签推送 `git tag vX.Y.Z && git push origin vX.Y.Z`。GitHub Actions（`.github/workflows/release.yml`，已配好仓库 Secret `TAURI_SIGNING_PRIVATE_KEY`）会自动构建签名版 NSIS 安装包（`-setup.exe`）、`.sig` 与 `latest.json`，供客户端内置更新器检测升级。
+
+## 3. 代码结构索引与硬性红线（Do & Don't）
+
+### 核心模块职责
+- `src-tauri/src/win_job.rs`：RAII `WinJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `taskkill /T /F`，确保退出或停止时整棵孙子进程树零残留。
+- `src-tauri/src/builtins.rs`：3 个进程内模块——`core-net`（纯 Rust `reqwest` + `rustls`，`SOCKS5h -> HTTP -> 直连` 自动协商下载与图片尺寸探测，无外部依赖）、`core-git`（调度宿主机 `git.exe` 以复用 SSH 密钥、凭据管理器与 Git 钩子，拦截 `--force`）、`core-devserver`（常驻开发服托管与一次性 `run_task` 执行器）。
+- `src-tauri/src/mcp_client.rs`：外部 `stdio` 与 `streamable-http` MCP 连接池（支持单服务独立代理开关、`stderr` 尾部捕获、超时 `notifications/cancelled`）。
+- `src-tauri/src/config.rs`：`%LOCALAPPDATA%\GeminiSidecar` 原子配置读写（含 `.bak` 快照）、宿主机工具链自动探测、Antigravity / Cursor / Claude Desktop 配置一键扫描导入。
+- `src-tauri/src/bridge.rs`：沙箱目录探测、`gsc.ps1` 注入、退避式无锁 IPC 循环、动态 Skill 初始化提示词生成。
+- `src-tauri/src/lib.rs`：Tauri 状态中枢、系统托盘菜单、窗口/托盘图标运行时注入、复用本地代理的 `tauri-plugin-updater` 更新检测与先停机清锁后升级逻辑。
+- `src/App.vue` & `src/style.css`：Vue 3 单页控制台与 Material You 双主题样式 Token。
+
+### 严禁违反的设计与工程红线
+1. **通用开源红线**：仓库内严禁硬编码任何特定公司域名、内部私有路径或业务脚本；更新源仓库标识统一从 `Cargo.toml` 元数据动态派生。
+2. **极简低文字密度 UI 红线**：
+   - 保持 Google Material You **Gemini Daylight**（冰蓝底壳 `#eef3fa` + 纯白内嵌圆角画布 + 极光渐变 + 语义彩色圆角图标块）默认主题与 **Ocean Slate Dark**（`#151c2c`）一键切换。
+   - **严禁堆砌说明性长段落**：保持 `216px` 窄侧栏与四字中文导航（`MCP 服务` / `驻留进程` / `调用记录` / `偏好设置`），顶栏不写技术副标题；`驻留进程` 不放手动路径启动表单；工具详情按钮保持圆圈信息图标 `ⓘ`（点击打开**只读**的方法与结构化参数说明弹窗，**不放** JSON 输入框与运行按钮）；`调用记录` 保持单行折叠流；路径列表浓缩为悬停看完整路径的状态胶囊。
+3. **互补镂空图标与缓存红线**：
+   - 应用、托盘与侧栏图标为**实心正圆 + 中心真实透明（`alpha = 0` / SVG `evenodd`）C1 连续 Gemini 四芒内凹菱形负空间镂空**，四向色彩严格对齐官方 Gemini 四色（上红 `#F23E34`、左黄 `#FFBC00`、下绿 `#1CB054`、右 Gemini 蓝 `#2B80FF`），统一由 `scripts/generate-icons.mjs` 生成。
+   - 必须保留 `src-tauri/build.rs` 中的 `cargo:rerun-if-changed=icons/*` 以及 `lib.rs` 中的 `include_bytes!` 依赖追踪与 `main_win.set_icon` 运行时注入，防止 Cargo 过程宏增量缓存或 Windows Explorer `iconcache.db` 导致任务栏图标不刷新。
+4. **Windows 子进程兼容红线**：
+   - 所有子进程必须加 `CREATE_NO_WINDOW` 并绑定 `WinJobObject`。
+   - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
+5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
+
+## 4. 当前进度（截至 v0.1.0）
+
+- [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
+- [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
+- [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
+- [x] Material You 明暗双主题重构、低文字密度减法改版、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
+- [x] 接入复用本地代理的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线，已推送 `v0.1.0` 标签触发首个正式版 Release。
+- [x] `README.md` 已补充醒目的 AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
+
+## 5. 下一步待办（按优先级排序）
+
+1. **正式版安装验证与开机自启（高优）**：
+   - 验证 `v0.1.0` GitHub Release 产出的 NSIS `-setup.exe` 安装运行及后续 `v0.1.1` 端内代理静默升级全流程。
+   - 在「偏好设置」单行补充 **开机自动启动并静默驻留托盘** 开关（接入 `tauri-plugin-autostart` 或 Windows `HKCU\...\Run` 注册表项，配合 `--minimized` 启动参数）。
+2. **安全与权限护栏阶段（中期，MVP 阶段曾明确延后）**：
+   - 增加可配置的工作区目录白名单（限制 `core-git` / `core-devserver` 可操作的根目录范围）。
+   - 为 `gsc.ps1` 与宿主机 IPC 增加本地会话随机 Token 校验，并支持为高危命令（如生产环境发版脚本或破坏性操作）配置可选原生托盘弹窗确认。
+3. **日常运维打磨（低优）**：
+   - `sidecar-artifacts/` 落盘临时文件与日志的定期自动清理（按体积或天数 TTL）。
+   - 当有活跃驻留进程或正在执行 MCP 调用时，支持系统托盘 Tooltip 动态显示运行摘要。
