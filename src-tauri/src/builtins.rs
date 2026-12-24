@@ -117,15 +117,19 @@ impl DevServerManager {
         }
         let _ = self.stop(&id).await;
 
+        cleanup_sandbox_powershell_cache_dir(&dir_path);
         let effective_path = build_effective_path(&settings.toolchains, discovered);
         let (program, args, label) = resolve_dev_command(&dir_path, script_or_cmd);
 
-        let mut cmd = build_windows_aware_command(&program, &args);
+        let mut cmd = build_windows_aware_command(&program, &args, &effective_path);
         cmd.current_dir(&dir_path)
             .env("PATH", &effective_path)
             .env("USERPROFILE", real_user_home())
             .env("HOME", real_user_home())
             .env("FORCE_COLOR", "0")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("npm_config_yes", "true")
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
@@ -293,28 +297,141 @@ fn resolve_dev_command(dir: &Path, script_or_cmd: &str) -> (String, Vec<String>,
     (pm.to_string(), args, label)
 }
 
-pub fn build_windows_aware_command(program: &str, args: &[String]) -> Command {
+/// Resolves an executable against `effective_path` using Windows `PATHEXT` precedence
+/// (`.exe`, `.cmd`, `.bat`, `.com`), returning `(resolved_path, is_batch_script)`.
+pub fn resolve_windows_executable(program: &str, effective_path: &str) -> (String, bool) {
+    let trimmed = program.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return (trimmed.to_string(), true);
+    }
+    if lower.ends_with(".exe") || lower.ends_with(".com") {
+        return (trimmed.to_string(), false);
+    }
+
+    let has_sep = trimmed.contains('\\') || trimmed.contains('/');
+    let exts = [".exe", ".cmd", ".bat", ".com"];
+
+    if has_sep {
+        let base = PathBuf::from(trimmed);
+        if base.is_file() {
+            return (trimmed.to_string(), false);
+        }
+        for ext in exts {
+            let candidate = PathBuf::from(format!("{}{}", trimmed, ext));
+            if candidate.is_file() {
+                let is_batch = ext == ".cmd" || ext == ".bat";
+                return (candidate.to_string_lossy().to_string(), is_batch);
+            }
+        }
+        return (trimmed.to_string(), false);
+    }
+
+    for dir_str in effective_path.split(';').filter(|d| !d.trim().is_empty()) {
+        let dir = Path::new(dir_str.trim());
+        for ext in exts {
+            let candidate = dir.join(format!("{}{}", trimmed, ext));
+            if candidate.is_file() {
+                let is_batch = ext == ".cmd" || ext == ".bat";
+                return (candidate.to_string_lossy().to_string(), is_batch);
+            }
+        }
+        let exact = dir.join(trimmed);
+        if exact.is_file() {
+            return (exact.to_string_lossy().to_string(), false);
+        }
+    }
+
+    let fallback_batch = matches!(
+        lower.as_str(),
+        "npm" | "pnpm" | "npx" | "yarn" | "corepack"
+    );
+    (trimmed.to_string(), fallback_batch)
+}
+
+pub fn build_windows_aware_command(
+    program: &str,
+    args: &[String],
+    effective_path: &str,
+) -> Command {
     #[cfg(windows)]
     {
-        let lower = program.to_lowercase();
-        let needs_cmd = lower.ends_with(".cmd")
-            || lower.ends_with(".bat")
-            || matches!(
-                lower.as_str(),
-                "npm" | "pnpm" | "npx" | "yarn" | "corepack"
-            );
-        if needs_cmd {
+        let (resolved, is_batch) = resolve_windows_executable(program, effective_path);
+        if is_batch {
             let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/C").arg(program);
+            cmd.arg("/D").arg("/C").arg(resolved);
             for a in args {
                 cmd.arg(a);
             }
             return cmd;
         }
+        let mut cmd = Command::new(resolved);
+        cmd.args(args);
+        return cmd;
     }
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    cmd
+    #[cfg(not(windows))]
+    {
+        let _ = effective_path;
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    }
+}
+
+/// Converts Sidecar proxy bypass patterns (`*.domain.com`, `localhost`, `127.*`) into
+/// a standard comma-separated `NO_PROXY` environment variable understood by Node, npm, curl, and Go.
+pub fn build_no_proxy_env(bypass_domains: &[String]) -> String {
+    let mut items: Vec<String> = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    for rule in bypass_domains {
+        let r = rule.trim().to_lowercase();
+        if r.is_empty() || r.ends_with(".*") {
+            continue;
+        }
+        let normalized = if let Some(suffix) = r.strip_prefix("*.") {
+            format!(".{}", suffix)
+        } else {
+            r
+        };
+        if !items.contains(&normalized) {
+            items.push(normalized);
+        }
+    }
+    items.join(",")
+}
+
+/// Removes stray `<projectDir>/Microsoft/.../ModuleAnalysisCache` folders occasionally created by
+/// Windows PowerShell inside sandboxes so release CLIs checking for a clean `git status` never fail.
+pub fn cleanup_sandbox_powershell_cache_dir(project_dir: &Path) {
+    let ms_dir = project_dir.join("Microsoft");
+    if !ms_dir.is_dir() {
+        return;
+    }
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_dir() {
+                collect_files(&p, out)?;
+            } else {
+                out.push(p);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    if collect_files(&ms_dir, &mut files).is_ok()
+        && files.iter().all(|f| {
+            f.to_string_lossy()
+                .to_lowercase()
+                .contains("moduleanalysiscache")
+        })
+    {
+        let _ = fs::remove_dir_all(&ms_dir);
+    }
 }
 
 pub fn strip_ansi(input: &str) -> String {
@@ -558,6 +675,7 @@ pub async fn execute_builtin_git(
     if !cwd.is_dir() {
         return Err(format!("Directory does not exist: {}", project_dir));
     }
+    cleanup_sandbox_powershell_cache_dir(&cwd);
 
     let git_args: Vec<String> = match action {
         "status" => vec!["status".into(), "--short".into(), "--branch".into()],
@@ -709,7 +827,7 @@ pub async fn execute_builtin_devserver(
             let timeout_sec = args
                 .get("timeoutSec")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(180);
+                .unwrap_or(300);
             let use_proxy = args
                 .get("useProxy")
                 .and_then(|v| v.as_bool())
@@ -719,11 +837,13 @@ pub async fn execute_builtin_devserver(
             } else {
                 None
             };
+            let target_dir = Path::new(project_dir);
+            cleanup_sandbox_powershell_cache_dir(target_dir);
             let effective_path = build_effective_path(&settings.toolchains, discovered);
             run_one_shot(
                 command,
                 &cmd_args,
-                Path::new(project_dir),
+                target_dir,
                 &effective_path,
                 proxy_opt,
                 timeout_sec,
@@ -901,27 +1021,39 @@ async fn run_one_shot(
     proxy: Option<&ProxySettings>,
     timeout_sec: u64,
 ) -> Result<Value, String> {
+    use tokio::io::AsyncReadExt;
+
     let started = std::time::Instant::now();
-    let mut cmd = build_windows_aware_command(program, args);
+    let mut cmd = build_windows_aware_command(program, args, effective_path);
     cmd.current_dir(cwd)
         .env("PATH", effective_path)
         .env("USERPROFILE", real_user_home())
         .env("HOME", real_user_home())
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
+        .env("FORCE_COLOR", "0")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("npm_config_yes", "true")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+        )
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     if let Some(p) = proxy {
         let http_p = format!("http://{}:{}", p.host, p.port);
+        let no_proxy = build_no_proxy_env(&p.bypass_domains);
         cmd.env("HTTP_PROXY", &http_p)
             .env("HTTPS_PROXY", &http_p)
-            .env("CARGO_HTTP_PROXY", &http_p);
+            .env("CARGO_HTTP_PROXY", &http_p)
+            .env("NO_PROXY", &no_proxy)
+            .env("no_proxy", &no_proxy);
     }
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}': {}", program, e))?;
     let pid = child.id();
@@ -930,34 +1062,109 @@ async fn run_one_shot(
         j.assign_pid(p);
     }
 
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_sec.clamp(5, 600)),
-        child.wait_with_output(),
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
+
+    let out_task = child.stdout.take().map(|mut reader| {
+        let buf_c = Arc::clone(&stdout_buf);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf_c.lock().await;
+                guard.extend_from_slice(&chunk[..n]);
+                if guard.len() > 262_144 {
+                    let drain_to = guard.len() - 200_000;
+                    guard.drain(..drain_to);
+                }
+            }
+        })
+    });
+
+    let err_task = child.stderr.take().map(|mut reader| {
+        let buf_c = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf_c.lock().await;
+                guard.extend_from_slice(&chunk[..n]);
+                if guard.len() > 262_144 {
+                    let drain_to = guard.len() - 200_000;
+                    guard.drain(..drain_to);
+                }
+            }
+        })
+    });
+
+    let effective_timeout = timeout_sec.clamp(5, 1200);
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(effective_timeout),
+        child.wait(),
     )
-    .await
-    {
-        Ok(Ok(output)) => {
-            let code = output.status.code().unwrap_or(-1);
+    .await;
+
+    match wait_res {
+        Ok(Ok(status)) => {
+            if let Some(t) = out_task {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), t).await;
+            }
+            if let Some(t) = err_task {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), t).await;
+            }
+            let out_str = strip_ansi(&String::from_utf8_lossy(&stdout_buf.lock().await))
+                .trim()
+                .to_string();
+            let err_str = strip_ansi(&String::from_utf8_lossy(&stderr_buf.lock().await))
+                .trim()
+                .to_string();
+            let code = status.code().unwrap_or(-1);
             Ok(json!({
-                "ok": output.status.success(),
+                "ok": status.success(),
                 "exitCode": code,
                 "durationMs": started.elapsed().as_millis() as u64,
-                "stdout": strip_ansi(&String::from_utf8_lossy(&output.stdout)).trim(),
-                "stderr": strip_ansi(&String::from_utf8_lossy(&output.stderr)).trim()
+                "stdout": out_str,
+                "stderr": err_str
             }))
         }
         Ok(Err(e)) => Err(format!("Process execution failed: {}", e)),
         Err(_) => {
+            // Kill entire child/grandchild process tree first, then preserve all partial output!
             if let Some(p) = pid {
                 kill_process_tree(p);
             }
+            let _ = child.kill().await;
             drop(job);
-            Err(format!(
-                "Command '{} {}' timed out after {}s",
-                program,
-                args.join(" "),
-                timeout_sec
-            ))
+            if let Some(t) = out_task {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t).await;
+            }
+            if let Some(t) = err_task {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t).await;
+            }
+            let out_str = strip_ansi(&String::from_utf8_lossy(&stdout_buf.lock().await))
+                .trim()
+                .to_string();
+            let err_str = strip_ansi(&String::from_utf8_lossy(&stderr_buf.lock().await))
+                .trim()
+                .to_string();
+            Ok(json!({
+                "ok": false,
+                "timedOut": true,
+                "exitCode": -1,
+                "durationMs": started.elapsed().as_millis() as u64,
+                "error": format!(
+                    "Command '{} {}' timed out after {}s (partial stdout/stderr preserved below)",
+                    program,
+                    args.join(" "),
+                    effective_timeout
+                ),
+                "stdout": out_str,
+                "stderr": err_str
+            }))
         }
     }
 }
@@ -1162,4 +1369,52 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(&'static str, u32, u32)> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_no_proxy_builder() {
+        let rules = vec![
+            "localhost".to_string(),
+            "127.*".to_string(),
+            "*.tuwan.com".to_string(),
+            "*.aliyuncs.com".to_string(),
+        ];
+        let np = build_no_proxy_env(&rules);
+        assert!(np.contains("localhost"));
+        assert!(np.contains("127.0.0.1"));
+        assert!(np.contains(".tuwan.com"));
+        assert!(np.contains(".aliyuncs.com"));
+        assert!(!np.contains("127.*"));
+    }
+
+    #[test]
+    fn test_resolve_windows_cmd_script() {
+        let temp = std::env::temp_dir().join(format!("gsc_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp);
+        let fake_cmd = temp.join("dh.cmd");
+        fs::write(&fake_cmd, "@echo off\r\necho ok\r\n").unwrap();
+
+        let (resolved, is_batch) = resolve_windows_executable("dh", &temp.to_string_lossy());
+        assert!(is_batch);
+        assert!(resolved.to_lowercase().ends_with("dh.cmd"));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn test_cleanup_sandbox_powershell_cache_only() {
+        let temp = std::env::temp_dir().join(format!("gsc_cache_test_{}", std::process::id()));
+        let nested = temp.join("Microsoft").join("Windows").join("PowerShell");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("ModuleAnalysisCache"), b"cache").unwrap();
+
+        cleanup_sandbox_powershell_cache_dir(&temp);
+        assert!(!temp.join("Microsoft").exists());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
 }

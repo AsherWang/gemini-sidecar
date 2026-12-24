@@ -45,7 +45,7 @@ impl StdioSession {
         let effective_path = build_effective_path(&settings.toolchains, discovered);
         let resolved_prog = resolve_program_with_toolchains(raw_cmd, settings, discovered);
 
-        let mut cmd = build_windows_aware_command(&resolved_prog, &spec.args);
+        let mut cmd = build_windows_aware_command(&resolved_prog, &spec.args, &effective_path);
         if let Some(cwd) = &spec.cwd {
             if std::path::Path::new(cwd).is_dir() {
                 cmd.current_dir(cwd);
@@ -55,6 +55,7 @@ impl StdioSession {
             .env("USERPROFILE", real_user_home())
             .env("HOME", real_user_home())
             .env("PYTHONIOENCODING", "utf-8")
+            .env("npm_config_yes", "true")
             .envs(&spec.env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -67,9 +68,12 @@ impl StdioSession {
             } else {
                 http_proxy.clone()
             };
+            let no_proxy = crate::builtins::build_no_proxy_env(&settings.proxy.bypass_domains);
             cmd.env("HTTP_PROXY", &http_proxy)
                 .env("HTTPS_PROXY", &http_proxy)
-                .env("ALL_PROXY", &all_proxy);
+                .env("ALL_PROXY", &all_proxy)
+                .env("NO_PROXY", &no_proxy)
+                .env("no_proxy", &no_proxy);
         }
 
         #[cfg(windows)]
