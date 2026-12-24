@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <clipPath id="gsc-hollow-gemini">
+      <path fill-rule="evenodd" clip-rule="evenodd" d="M 128 10.24 A 117.76 117.76 0 1 1 128 245.76 A 117.76 117.76 0 1 1 128 10.24 Z M 130.69 35.58 C 146.09 78.46, 177.54 109.91, 220.42 125.31 C 225.28 127.06, 225.28 128.94, 220.42 130.69 C 177.54 146.09, 146.09 177.54, 130.69 220.42 C 128.94 225.28, 127.06 225.28, 125.31 220.42 C 109.91 177.54, 78.46 146.09, 35.58 130.69 C 30.72 128.94, 30.72 127.06, 35.58 125.31 C 78.46 109.91, 109.91 78.46, 125.31 35.58 C 127.06 30.72, 128.94 30.72, 130.69 35.58 Z" />
+    </clipPath>
+    <radialGradient id="gsc-yellow" cx="6%" cy="50%" r="54%">
+      <stop offset="0%" stop-color="#FFBC00" />
+      <stop offset="55%" stop-color="#FFBC00" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#FFBC00" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-orange" cx="18%" cy="20%" r="48%">
+      <stop offset="0%" stop-color="#FF7222" />
+      <stop offset="100%" stop-color="#FF7222" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-red" cx="44%" cy="6%" r="52%">
+      <stop offset="0%" stop-color="#F23E34" />
+      <stop offset="52%" stop-color="#F23E34" stop-opacity="0.78" />
+      <stop offset="100%" stop-color="#F23E34" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-iris" cx="64%" cy="10%" r="36%">
+      <stop offset="0%" stop-color="#826AF8" stop-opacity="0.88" />
+      <stop offset="100%" stop-color="#826AF8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-lime" cx="18%" cy="80%" r="48%">
+      <stop offset="0%" stop-color="#84CA22" />
+      <stop offset="100%" stop-color="#84CA22" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-green" cx="46%" cy="94%" r="54%">
+      <stop offset="0%" stop-color="#1CB054" />
+      <stop offset="54%" stop-color="#1CB054" stop-opacity="0.8" />
+      <stop offset="100%" stop-color="#1CB054" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gsc-blue" cx="88%" cy="50%" r="68%">
+      <stop offset="0%" stop-color="#2B80FF" />
+      <stop offset="58%" stop-color="#3186FF" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#3186FF" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#gsc-hollow-gemini)">
+    <rect width="256" height="256" fill="#3186FF" />
+    <rect width="256" height="256" fill="url(#gsc-orange)" />
+    <rect width="256" height="256" fill="url(#gsc-lime)" />
+    <rect width="256" height="256" fill="url(#gsc-yellow)" />
+    <rect width="256" height="256" fill="url(#gsc-green)" />
+    <rect width="256" height="256" fill="url(#gsc-iris)" />
+    <rect width="256" height="256" fill="url(#gsc-red)" />
+    <rect width="256" height="256" fill="url(#gsc-blue)" />
+  </g>
+</svg>
