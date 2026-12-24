@@ -751,9 +751,16 @@ pub fn run() {
                         }
                     });
 
-                if let Some(default_icon) = app.default_window_icon().cloned() {
-                    tray_builder = tray_builder.icon(default_icon);
+                // Force rustc dependency tracking on icon assets & push fresh WM_SETICON to bypass Explorer cache
+                const _ICON_DEP_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+                const _ICON_DEP_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
+                let _ = (_ICON_DEP_ICO.len(), _ICON_DEP_PNG.len());
+
+                let runtime_icon = tauri::include_image!("icons/128x128@2x.png");
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.set_icon(runtime_icon.clone());
                 }
+                tray_builder = tray_builder.icon(runtime_icon);
                 let _ = tray_builder.build(app)?;
 
                 Ok(())
