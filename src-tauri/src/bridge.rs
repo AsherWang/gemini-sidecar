@@ -168,7 +168,7 @@ pub fn write_heartbeats() {
     let now_ms = Utc::now().timestamp_millis();
     let payload = json!({
         "pid": std::process::id(),
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "updatedAt": Utc::now().to_rfc3339(),
         "updatedAtMs": now_ms
     });

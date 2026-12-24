@@ -184,7 +184,7 @@ impl StdioSession {
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": { "name": "gemini-sidecar", "version": "0.1.0" }
+                    "clientInfo": { "name": "gemini-sidecar", "version": env!("CARGO_PKG_VERSION") }
                 }),
                 35_000,
             )
@@ -368,7 +368,7 @@ impl HttpSession {
                     "params": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {},
-                        "clientInfo": { "name": "gemini-sidecar", "version": "0.1.0" }
+                        "clientInfo": { "name": "gemini-sidecar", "version": env!("CARGO_PKG_VERSION") }
                     }
                 }),
                 true,

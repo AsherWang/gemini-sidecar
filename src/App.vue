@@ -1374,7 +1374,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.0" }}
+                  v{{ updateStatus?.currentVersion || "0.1.1" }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"

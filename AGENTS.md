@@ -50,14 +50,14 @@ node scripts/generate-icons.mjs
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.0）
+## 4. 当前进度（截至 v0.1.1）
 
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
 - [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
 - [x] Material You 明暗双主题重构、低文字密度减法改版（移除左下角冗余代理胶囊，新增底部 `如何开始` 引导页签）、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
-- [x] 接入直连优先 + 本地代理回退的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0`）。
-- [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + ZIP 自动解压 + 落盘后自动清理云盘临时文件，彻底告别开放公开下载链接）。
+- [x] 接入直连优先 + 本地代理回退的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0` 与 `v0.1.1`）。
+- [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + ZIP 自动解压 + 落盘后自动清理云盘临时文件，已实机跑通验证；配套带控制台直达跳转的 `?` 帮助说明弹窗）。
 - [x] `README.md` 已补充醒目的 AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
 
 ## 5. 下一步待办（按优先级排序）

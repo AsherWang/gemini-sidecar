@@ -105,7 +105,7 @@ impl SidecarHub {
                 },
                 tool_count: tools.len(),
                 pid: Some(std::process::id()),
-                server_version: Some("0.1.0".to_string()),
+                server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 last_error: None,
                 stderr_tail: Vec::new(),
                 use_proxy: name == "core-net" && settings.proxy.enabled,
