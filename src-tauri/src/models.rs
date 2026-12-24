@@ -206,3 +206,16 @@ pub struct DashboardSnapshot {
     pub call_logs: Vec<CallLogEntry>,
     pub bridges: Vec<BridgeTargetStatus>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateStatus {
+    pub current_version: String,
+    pub has_update: bool,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+    pub can_silent_install: bool,
+    pub release_url: String,
+    pub status_message: Option<String>,
+}

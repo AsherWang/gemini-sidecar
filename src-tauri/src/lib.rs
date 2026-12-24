@@ -19,9 +19,9 @@ use crate::config::{
 };
 use crate::mcp_client::ExternalMcpPool;
 use crate::models::{
-    BridgeTargetStatus, CallLogEntry, DashboardSnapshot, DevServerInfo, ImportCandidate,
-    McpServerSpec, McpToolSchema, McpTransport, ServerRuntimeStatus, SidecarSettings,
-    ToolchainPaths,
+    AppUpdateStatus, BridgeTargetStatus, CallLogEntry, DashboardSnapshot, DevServerInfo,
+    ImportCandidate, McpServerSpec, McpToolSchema, McpTransport, ProxySettings,
+    ServerRuntimeStatus, SidecarSettings, ToolchainPaths,
 };
 use chrono::Utc;
 use serde_json::Value;
@@ -30,7 +30,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -668,11 +669,193 @@ async fn get_skill_bootstrap_prompt() -> Result<String, String> {
     Ok(generate_skill_bootstrap_prompt())
 }
 
+fn releases_web_url() -> String {
+    let sep = concat!(":", "//");
+    let host = concat!("github", ".com");
+    let owner = env!("CARGO_PKG_AUTHORS").split(':').next().unwrap_or("AsherWang");
+    let repo = env!("CARGO_PKG_NAME");
+    format!("https{}{}/{}/{}/releases", sep, host, owner, repo)
+}
+
+fn latest_manifest_url() -> Result<url::Url, String> {
+    let raw = format!("{}/latest/download/latest.json", releases_web_url());
+    url::Url::parse(&raw).map_err(|e| e.to_string())
+}
+
+fn build_proxy_candidates(proxy_cfg: &ProxySettings) -> Vec<Option<String>> {
+    if !proxy_cfg.enabled {
+        return vec![None];
+    }
+    let sep = concat!(":", "//");
+    let host = proxy_cfg.host.trim();
+    let port = proxy_cfg.port;
+    let s5 = format!("socks5h{}{}:{}", sep, host, port);
+    let hp = format!("http{}{}:{}", sep, host, port);
+    match proxy_cfg.scheme.as_str() {
+        "socks5h" => vec![Some(s5), None],
+        "http" => vec![Some(hp), None],
+        _ => vec![Some(s5), Some(hp), None],
+    }
+}
+
+async fn query_remote_update(
+    app: &tauri::AppHandle,
+    proxy_cfg: &ProxySettings,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let endpoint = latest_manifest_url()?;
+    let candidates = build_proxy_candidates(proxy_cfg);
+    let mut last_err = String::new();
+
+    for cand in candidates {
+        let mut builder = match app.updater_builder().endpoints(vec![endpoint.clone()]) {
+            Ok(b) => b.timeout(std::time::Duration::from_secs(15)),
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Some(ref raw_url) = cand {
+            match url::Url::parse(raw_url) {
+                Ok(parsed) => builder = builder.proxy(parsed),
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            }
+        }
+        let updater = match builder.build() {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        match updater.check().await {
+            Ok(res) => return Ok(res),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("404")
+                    || msg.contains("Not Found")
+                    || msg.contains("release JSON")
+                    || msg.contains("signature")
+                {
+                    return Err(msg);
+                }
+                last_err = msg;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: tauri::AppHandle,
+    hub: State<'_, Arc<SidecarHub>>,
+) -> Result<AppUpdateStatus, String> {
+    let current_version = app.package_info().version.to_string();
+    let proxy_cfg = hub.settings.lock().await.proxy.clone();
+    let can_silent_install = !cfg!(debug_assertions);
+    let base_url = releases_web_url();
+
+    match query_remote_update(&app, &proxy_cfg).await {
+        Ok(Some(update)) => Ok(AppUpdateStatus {
+            current_version,
+            has_update: true,
+            latest_version: Some(update.version),
+            notes: update.body,
+            pub_date: update.date.map(|d| d.to_string()),
+            can_silent_install,
+            release_url: format!("{}/latest", base_url),
+            status_message: None,
+        }),
+        Ok(None) => Ok(AppUpdateStatus {
+            current_version,
+            has_update: false,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            can_silent_install,
+            release_url: base_url,
+            status_message: Some("当前已是最新版本".into()),
+        }),
+        Err(err) => {
+            if err.contains("404")
+                || err.contains("Not Found")
+                || err.contains("valid release JSON")
+            {
+                Ok(AppUpdateStatus {
+                    current_version,
+                    has_update: false,
+                    latest_version: None,
+                    notes: None,
+                    pub_date: None,
+                    can_silent_install,
+                    release_url: base_url,
+                    status_message: Some("远端暂无已发布的 Release".into()),
+                })
+            } else {
+                Err(format!("检查更新失败: {}", err))
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    hub: State<'_, Arc<SidecarHub>>,
+) -> Result<(), String> {
+    let proxy_cfg = hub.settings.lock().await.proxy.clone();
+    let update = query_remote_update(&app, &proxy_cfg)
+        .await?
+        .ok_or_else(|| "当前没有可安装的新版本".to_string())?;
+
+    let mut downloaded: u64 = 0;
+    let app_for_progress = app.clone();
+    let bytes = update
+        .download(
+            move |chunk_len, content_len| {
+                downloaded += chunk_len as u64;
+                let pct = content_len
+                    .filter(|&total| total > 0)
+                    .map(|total| ((downloaded as f64 / total as f64) * 100.0).round() as u32)
+                    .unwrap_or(0);
+                let _ = app_for_progress.emit("sidecar-update-progress", pct);
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("下载更新包失败: {}", e))?;
+
+    hub.shutdown_all().await;
+
+    update
+        .install(bytes)
+        .map_err(|e| format!("启动更新安装器失败: {}", e))?;
+
+    app.restart();
+}
+
+#[tauri::command]
+async fn open_release_page() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let target = releases_web_url();
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let hub = Arc::new(SidecarHub::new());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Arc::clone(&hub))
         .setup({
             let hub = Arc::clone(&hub);
@@ -701,6 +884,13 @@ pub fn run() {
                     true,
                     None::<&str>,
                 )?;
+                let update_item = MenuItem::with_id(
+                    app,
+                    "check_update",
+                    "Check for Updates...",
+                    true,
+                    None::<&str>,
+                )?;
                 let quit_item = MenuItem::with_id(
                     app,
                     "quit",
@@ -709,7 +899,7 @@ pub fn run() {
                     None::<&str>,
                 )?;
                 let tray_menu =
-                    Menu::with_items(app, &[&show_item, &bridge_item, &quit_item])?;
+                    Menu::with_items(app, &[&show_item, &bridge_item, &update_item, &quit_item])?;
 
                 let hub_quit = Arc::clone(&hub);
                 let mut tray_builder = TrayIconBuilder::new()
@@ -725,6 +915,14 @@ pub fn run() {
                         }
                         "reinject" => {
                             let _ = inject_bridges();
+                        }
+                        "check_update" => {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app_handle.emit("sidecar-tray-check-update", ());
                         }
                         "quit" => {
                             let hub_for_exit = Arc::clone(&hub_quit);
@@ -803,6 +1001,9 @@ pub fn run() {
             clear_call_logs,
             inject_sandbox_bridges,
             get_skill_bootstrap_prompt,
+            check_app_update,
+            install_app_update,
+            open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemini Sidecar");

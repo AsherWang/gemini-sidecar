@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppUpdateStatus,
   BridgeTargetStatus,
   DashboardSnapshot,
   DevServerInfo,
@@ -105,6 +106,30 @@ export const sidecarApi = {
 
   async getSkillBootstrapPrompt(): Promise<string> {
     return invoke<string>("get_skill_bootstrap_prompt");
+  },
+
+  async checkAppUpdate(): Promise<AppUpdateStatus> {
+    if (!isTauri()) {
+      return {
+        currentVersion: "0.1.0",
+        hasUpdate: false,
+        latestVersion: null,
+        notes: null,
+        pubDate: null,
+        canSilentInstall: false,
+        releaseUrl: "",
+        statusMessage: "当前已是最新版本",
+      };
+    }
+    return invoke<AppUpdateStatus>("check_app_update");
+  },
+
+  async installAppUpdate(): Promise<void> {
+    return invoke<void>("install_app_update");
+  },
+
+  async openReleasePage(): Promise<void> {
+    return invoke<void>("open_release_page");
   },
 };
 

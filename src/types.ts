@@ -121,3 +121,14 @@ export interface DashboardSnapshot {
   callLogs: CallLogEntry[];
   bridges: BridgeTargetStatus[];
 }
+
+export interface AppUpdateStatus {
+  currentVersion: string;
+  hasUpdate: boolean;
+  latestVersion: string | null;
+  notes: string | null;
+  pubDate: string | null;
+  canSilentInstall: boolean;
+  releaseUrl: string;
+  statusMessage: string | null;
+}
