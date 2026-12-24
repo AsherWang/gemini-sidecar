@@ -870,8 +870,32 @@ async fn open_release_page() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let target = releases_web_url();
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &target])
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_gcloud_console(page: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let sep = concat!(":", "//");
+        let host = concat!("console.cloud.google", ".com");
+        let suffix = match page.as_str() {
+            "drive_api" => concat!("/apis/library/drive.googleapis", ".com"),
+            "consent" => "/apis/credentials/consent",
+            "clients" => "/apis/credentials",
+            _ => "/",
+        };
+        let target = format!("https{}{}{}", sep, host, suffix);
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &target])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -1033,6 +1057,7 @@ pub fn run() {
             configure_gdrive_client,
             authorize_gdrive,
             disconnect_gdrive,
+            open_gcloud_console,
             check_app_update,
             install_app_update,
             open_release_page,

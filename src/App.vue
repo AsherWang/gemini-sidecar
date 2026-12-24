@@ -86,6 +86,7 @@ const updateProgress = ref<number>(0);
 
 // Google Drive private staging modal state
 const showGDriveModal = ref(false);
+const showGDriveHelpModal = ref(false);
 const gdriveJsonInput = ref("");
 const gdriveClientSecretInput = ref("");
 const gdriveAuthorizing = ref(false);
@@ -1195,6 +1196,18 @@ function formatTime(iso: string): string {
                   </svg>
                 </div>
                 <span class="card-title">云盘中转</span>
+                <button
+                  type="button"
+                  class="help-icon-btn"
+                  title="查看用途与分步配置说明"
+                  @click="showGDriveHelpModal = true"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                    <path
+                      d="M11 18h2v-2h-2v2zm1-16C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-2.21 0-4 1.79-4 4h2c0-1.1.9-2 2-2s2 .9 2 2c0 2-3 1.75-3 5h2c0-2.25 3-2.5 3-5 0-2.21-1.79-4-4-4z"
+                    />
+                  </svg>
+                </button>
                 <span
                   v-if="snapshot?.gdrive.authorized"
                   class="chip chip-pill chip-connected mono"
@@ -1701,16 +1714,21 @@ function formatTime(iso: string): string {
         </div>
 
         <div class="dialog-body">
-          <details class="stderr-drawer" style="margin: 0 0 12px">
-            <summary>如何获取桌面端 OAuth JSON（只需一次）</summary>
-            <div class="param-row" style="margin-top: 8px; font-size: 12px; line-height: 1.6">
-              1. 在 Google Cloud Console 启用 <b>Google Drive API</b>。<br />
-              2. 在 OAuth 同意屏幕（Audience）将发布状态设为 <b>In production</b>（个人自用无需提交审核，可避免 7 天重新登录）。<br />
-              3. 在「凭据」中创建 <b>OAuth 客户端 ID → 桌面应用 (Desktop app)</b>，下载 JSON 并粘贴到下方。
-            </div>
-          </details>
-
-          <label class="m3-label">粘贴下载的 OAuth JSON 内容（或仅填 Client ID）</label>
+          <div class="label-row-between">
+            <label class="m3-label" style="margin-bottom: 0">
+              粘贴下载的 OAuth JSON 内容（或仅填 Client ID）
+            </label>
+            <button
+              type="button"
+              class="link-btn"
+              @click="
+                showGDriveModal = false;
+                showGDriveHelpModal = true;
+              "
+            >
+              查看分步获取指南
+            </button>
+          </div>
           <textarea
             v-model="gdriveJsonInput"
             rows="5"
@@ -1741,6 +1759,96 @@ function formatTime(iso: string): string {
               @click="handleSaveAndAuthorizeGDrive"
             >
               <span>{{ gdriveAuthorizing ? "等待浏览器授权..." : "浏览器授权" }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DIALOG 5: GOOGLE DRIVE STAGING PURPOSE & STEP-BY-STEP GUIDE -->
+    <div
+      v-if="showGDriveHelpModal"
+      class="m3-scrim"
+      @click.self="showGDriveHelpModal = false"
+    >
+      <div class="m3-dialog dialog-guide">
+        <div class="dialog-header">
+          <h2>关于「云盘中转」与配置指南</h2>
+          <button class="btn-icon sm" @click="showGDriveHelpModal = false">✕</button>
+        </div>
+
+        <div class="dialog-body">
+          <div class="help-purpose-box">
+            <div class="help-purpose-title">这是用来做什么的？（按需配置）</div>
+            <p>
+              Gemini 生图工具与云端沙箱产出的<strong>图片物料、ZIP、Office/PDF 等二进制文件</strong>运行在云端容器内，无法像纯文本代码那样直接写进本地硬盘；而桌面端自带的云盘下载器在本地代理环境下容易连接超时。
+            </p>
+            <p style="margin-top: 6px">
+              绑定云盘中转后，Gemini 只需将文件<strong>私有存入云盘临时目录</strong>（无需开放“任何人可访问”的公开外链，零泄密风险），Sidecar 会自动探测直连或回退本地代理将其<strong>秒拉到本地项目目录，并在校验落盘后自动删掉云盘临时文件</strong>（云盘零残留）。若平时不需要让 Gemini 出图落本地，可跳过不配。
+            </p>
+          </div>
+
+          <div class="section-label" style="margin-top: 16px">一次性配置步骤（免费，无需绑卡）</div>
+
+          <div class="help-steps">
+            <div class="help-step-card">
+              <div class="icon-squircle sm hue-blue guide-num">1</div>
+              <div class="guide-body">
+                <div class="guide-title">新建项目并启用 Google Drive API</div>
+                <div class="guide-desc">
+                  登录与你云盘一致的 Google 账号；若顶部尚无项目，先点左上角新建一个项目，然后点击蓝色 <b>Enable（启用）</b> 开启 Google Drive API。
+                </div>
+              </div>
+              <button @click="sidecarApi.openGCloudConsole('drive_api')">打开页面 ↗</button>
+            </div>
+
+            <div class="help-step-card">
+              <div class="icon-squircle sm hue-violet guide-num">2</div>
+              <div class="guide-body">
+                <div class="guide-title">配置同意屏幕并切为 In production（免 7 天失效）</div>
+                <div class="guide-desc">
+                  选择 <b>External（外部）</b> 填入应用名称（如 Sidecar）和本人邮箱保存；随后在 <b>Audience（目标对象）</b> 页点击 <b>Publish App（发布应用）</b> 切至正式状态。顶部出现的黄色 <code>requires verification</code> 审核提示<b>直接忽略</b>，个人自用无需提交官方审核。
+                </div>
+              </div>
+              <button @click="sidecarApi.openGCloudConsole('consent')">打开页面 ↗</button>
+            </div>
+
+            <div class="help-step-card">
+              <div class="icon-squircle sm hue-emerald guide-num">3</div>
+              <div class="guide-body">
+                <div class="guide-title">创建桌面端凭据并下载 JSON</div>
+                <div class="guide-desc">
+                  进入 <b>Clients / 凭据</b> → 点击顶部 <b>+ Create Client</b> → 应用类型选 <b>Desktop app（桌面应用）</b>，底部 <code>Use this client for an AI-powered agent</code> <b>保持不勾选</b>，创建后点击 <b>Download JSON</b>。
+                </div>
+              </div>
+              <button @click="sidecarApi.openGCloudConsole('clients')">打开页面 ↗</button>
+            </div>
+
+            <div class="help-step-card">
+              <div class="icon-squircle sm hue-coral guide-num">4</div>
+              <div class="guide-body">
+                <div class="guide-title">粘贴 JSON 并完成一次浏览器授权</div>
+                <div class="guide-desc">
+                  用记事本打开刚下载的 JSON 全选复制，点「绑定账号」粘贴并点「浏览器授权」。网页提示“Google 尚未验证此应用”时，点左下角 <b>高级 (Advanced) → 继续前往 (unsafe)</b> 勾选云盘权限放行一次即长期有效。
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dialog-footer">
+          <span class="meta-tag">凭证与 Token 仅保存在本机 AppData 目录</span>
+          <div class="bar-actions">
+            <button @click="showGDriveHelpModal = false">关闭</button>
+            <button
+              v-if="!snapshot?.gdrive.authorized"
+              class="btn-filled"
+              @click="
+                showGDriveHelpModal = false;
+                openGDriveModal();
+              "
+            >
+              去粘贴 JSON 绑定
             </button>
           </div>
         </div>
@@ -2650,5 +2758,80 @@ function formatTime(iso: string): string {
   height: 1px;
   background: var(--border-card);
   margin: 16px 0;
+}
+
+.help-icon-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-shape-full);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.help-icon-btn:hover {
+  background: var(--surface-subtle);
+  color: var(--primary);
+}
+
+.label-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.link-btn {
+  height: auto;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.link-btn:hover {
+  background: var(--tonal-bg);
+}
+
+.dialog-guide {
+  width: 680px;
+}
+
+.help-purpose-box {
+  background: var(--tonal-bg);
+  color: var(--text-primary);
+  border-radius: var(--md-shape-lg);
+  padding: 13px 16px;
+  font-size: 12.5px;
+  line-height: 1.58;
+}
+
+.help-purpose-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tonal-fg);
+  margin-bottom: 5px;
+}
+
+.help-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.help-step-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  background: var(--surface-code);
+  border: 1px solid var(--border-card);
+  border-radius: var(--md-shape-lg);
+  padding: 12px 14px;
 }
 </style>

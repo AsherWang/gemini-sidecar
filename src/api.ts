@@ -150,6 +150,12 @@ export const sidecarApi = {
   async disconnectGDrive(): Promise<GDriveAuthStatus> {
     return invoke<GDriveAuthStatus>("disconnect_gdrive");
   },
+
+  async openGCloudConsole(
+    page: "home" | "drive_api" | "consent" | "clients"
+  ): Promise<void> {
+    return invoke<void>("open_gcloud_console", { page });
+  },
 };
 
 function createBrowserPreviewMock(): DashboardSnapshot {
