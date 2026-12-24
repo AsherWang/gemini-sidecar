@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod builtins;
 pub mod config;
+pub mod gdrive;
 pub mod mcp_client;
 pub mod models;
 pub mod win_job;
@@ -20,8 +21,8 @@ use crate::config::{
 use crate::mcp_client::ExternalMcpPool;
 use crate::models::{
     AppUpdateStatus, BridgeTargetStatus, CallLogEntry, DashboardSnapshot, DevServerInfo,
-    ImportCandidate, McpServerSpec, McpToolSchema, McpTransport, ProxySettings,
-    ServerRuntimeStatus, SidecarSettings, ToolchainPaths,
+    GDriveAuthStatus, ImportCandidate, McpServerSpec, McpToolSchema, McpTransport,
+    ProxySettings, ServerRuntimeStatus, SidecarSettings, ToolchainPaths,
 };
 use chrono::Utc;
 use serde_json::Value;
@@ -436,6 +437,7 @@ async fn get_dashboard_snapshot(hub: State<'_, Arc<SidecarHub>>) -> Result<Dashb
     let dev_servers = hub.dev_servers.list().await;
     let call_logs: Vec<CallLogEntry> = hub.call_logs.lock().await.iter().cloned().collect();
     let bridges = discover_sandbox_users();
+    let gdrive = crate::gdrive::current_gdrive_status();
 
     Ok(DashboardSnapshot {
         data_dir: app_data_dir().to_string_lossy().to_string(),
@@ -445,7 +447,27 @@ async fn get_dashboard_snapshot(hub: State<'_, Arc<SidecarHub>>) -> Result<Dashb
         dev_servers,
         call_logs,
         bridges,
+        gdrive,
     })
+}
+
+#[tauri::command]
+async fn configure_gdrive_client(
+    raw_input: String,
+    client_secret: Option<String>,
+) -> Result<GDriveAuthStatus, String> {
+    crate::gdrive::configure_oauth_client(&raw_input, client_secret.as_deref())
+}
+
+#[tauri::command]
+async fn authorize_gdrive(hub: State<'_, Arc<SidecarHub>>) -> Result<GDriveAuthStatus, String> {
+    let proxy_cfg = hub.settings.lock().await.proxy.clone();
+    crate::gdrive::start_interactive_oauth(&proxy_cfg).await
+}
+
+#[tauri::command]
+async fn disconnect_gdrive() -> Result<GDriveAuthStatus, String> {
+    crate::gdrive::clear_gdrive_auth()
 }
 
 #[tauri::command]
@@ -691,10 +713,11 @@ fn build_proxy_candidates(proxy_cfg: &ProxySettings) -> Vec<Option<String>> {
     let port = proxy_cfg.port;
     let s5 = format!("socks5h{}{}:{}", sep, host, port);
     let hp = format!("http{}{}:{}", sep, host, port);
+    // Direct-first probe, then fallback to configured local proxy
     match proxy_cfg.scheme.as_str() {
-        "socks5h" => vec![Some(s5), None],
-        "http" => vec![Some(hp), None],
-        _ => vec![Some(s5), Some(hp), None],
+        "socks5h" => vec![None, Some(s5)],
+        "http" => vec![None, Some(hp)],
+        _ => vec![None, Some(s5), Some(hp)],
     }
 }
 
@@ -704,11 +727,17 @@ async fn query_remote_update(
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     let endpoint = latest_manifest_url()?;
     let candidates = build_proxy_candidates(proxy_cfg);
+    let has_fallback = candidates.len() > 1;
     let mut last_err = String::new();
 
     for cand in candidates {
+        let req_timeout = if cand.is_none() && has_fallback {
+            std::time::Duration::from_secs(4)
+        } else {
+            std::time::Duration::from_secs(15)
+        };
         let mut builder = match app.updater_builder().endpoints(vec![endpoint.clone()]) {
-            Ok(b) => b.timeout(std::time::Duration::from_secs(15)),
+            Ok(b) => b.timeout(req_timeout),
             Err(e) => return Err(e.to_string()),
         };
         if let Some(ref raw_url) = cand {
@@ -1001,6 +1030,9 @@ pub fn run() {
             clear_call_logs,
             inject_sandbox_bridges,
             get_skill_bootstrap_prompt,
+            configure_gdrive_client,
+            authorize_gdrive,
+            disconnect_gdrive,
             check_app_update,
             install_app_update,
             open_release_page,

@@ -197,6 +197,15 @@ pub struct ImportCandidate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GDriveAuthStatus {
+    pub configured: bool,
+    pub authorized: bool,
+    pub user_email: Option<String>,
+    pub client_id_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
     pub data_dir: String,
     pub settings: SidecarSettings,
@@ -205,6 +214,7 @@ pub struct DashboardSnapshot {
     pub dev_servers: Vec<DevServerInfo>,
     pub call_logs: Vec<CallLogEntry>,
     pub bridges: Vec<BridgeTargetStatus>,
+    pub gdrive: GDriveAuthStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

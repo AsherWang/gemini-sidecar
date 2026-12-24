@@ -620,6 +620,20 @@ pub fn builtin_net_tools() -> Vec<McpToolSchema> {
                 "required": ["urls"]
             }),
         },
+        McpToolSchema {
+            name: "pull_drive_file".to_string(),
+            description: "Download a private Google Drive staging file by fileId directly to a local path (Direct-first with automatic proxy fallback, optional ZIP extraction, and automatic Drive file deletion after verification — zero public link sharing needed).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "fileId": { "type": "string", "description": "Google Drive file ID" },
+                    "destPath": { "type": "string", "description": "Local file path (or target folder when extractZip=true)" },
+                    "extractZip": { "type": "boolean", "description": "Automatically extract ZIP archive into destPath (default false)" },
+                    "deleteAfterPull": { "type": "boolean", "description": "Automatically delete temporary staging file from Google Drive after local write succeeds (default true)" }
+                },
+                "required": ["fileId", "destPath"]
+            }),
+        },
     ]
 }
 
@@ -1009,6 +1023,32 @@ pub async fn execute_builtin_net(
             }
             Ok(json!({ "images": out }))
         }
+        "pull_drive_file" => {
+            let file_id = args
+                .get("fileId")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'fileId'")?;
+            let dest_path = args
+                .get("destPath")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'destPath'")?;
+            let extract_zip = args
+                .get("extractZip")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let delete_after_pull = args
+                .get("deleteAfterPull")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            crate::gdrive::pull_private_drive_file(
+                file_id,
+                dest_path,
+                extract_zip,
+                delete_after_pull,
+                &settings.proxy,
+            )
+            .await
+        }
         other => Err(format!("Unknown core-net tool '{}'", other)),
     }
 }
@@ -1224,7 +1264,60 @@ pub fn should_bypass_proxy(url: &str, bypass_rules: &[String]) -> bool {
     false
 }
 
-async fn fetch_bytes_with_smart_proxy(
+fn direct_blocked_cache() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn extract_url_host(url: &str) -> String {
+    let sep = concat!(":", "//");
+    url.split(sep)
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn is_host_direct_blocked(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(mut map) = direct_blocked_cache().lock() {
+        if let Some(&ts) = map.get(host) {
+            if ts.elapsed() < std::time::Duration::from_secs(600) {
+                return true;
+            }
+            map.remove(host);
+        }
+    }
+    false
+}
+
+fn mark_host_direct_blocked(host: &str) {
+    if !host.is_empty() {
+        if let Ok(mut map) = direct_blocked_cache().lock() {
+            map.insert(host.to_string(), std::time::Instant::now());
+        }
+    }
+}
+
+fn clear_host_direct_blocked(host: &str) {
+    if !host.is_empty() {
+        if let Ok(mut map) = direct_blocked_cache().lock() {
+            map.remove(host);
+        }
+    }
+}
+
+/// Direct-first smart HTTP engine: probes direct connection first (2.5s handshake timeout with
+/// 10-minute per-host reachability cache), and falls back automatically to local proxy on failure.
+pub async fn fetch_bytes_with_smart_proxy(
     url: &str,
     method: &str,
     headers: &HashMap<String, String>,
@@ -1233,42 +1326,48 @@ async fn fetch_bytes_with_smart_proxy(
     port_override: Option<u16>,
     force_direct: bool,
 ) -> Result<(Vec<u8>, u16, String, String), String> {
-    let use_proxy = !force_direct
+    let sep = concat!(":", "//");
+    let host = extract_url_host(url);
+    let proxy_allowed = !force_direct
         && (port_override.is_some()
             || (proxy_cfg.enabled && !should_bypass_proxy(url, &proxy_cfg.bypass_domains)));
 
     let port = port_override.unwrap_or(proxy_cfg.port);
-    let candidates: Vec<(String, Option<String>)> = if !use_proxy {
-        vec![("direct".to_string(), None)]
-    } else {
-        match proxy_cfg.scheme.as_str() {
-            "socks5h" => vec![(
-                format!("socks5h://{}:{}", proxy_cfg.host, port),
-                Some(format!("socks5h://{}:{}", proxy_cfg.host, port)),
-            )],
-            "http" => vec![(
-                format!("http://{}:{}", proxy_cfg.host, port),
-                Some(format!("http://{}:{}", proxy_cfg.host, port)),
-            )],
-            _ => vec![
-                (
-                    format!("socks5h://{}:{}", proxy_cfg.host, port),
-                    Some(format!("socks5h://{}:{}", proxy_cfg.host, port)),
-                ),
-                (
-                    format!("http://{}:{}", proxy_cfg.host, port),
-                    Some(format!("http://{}:{}", proxy_cfg.host, port)),
-                ),
-            ],
-        }
+    let s5 = format!("socks5h{}{}:{}", sep, proxy_cfg.host, port);
+    let hp = format!("http{}{}:{}", sep, proxy_cfg.host, port);
+    let proxy_list: Vec<(String, Option<String>)> = match proxy_cfg.scheme.as_str() {
+        "socks5h" => vec![(s5.clone(), Some(s5))],
+        "http" => vec![(hp.clone(), Some(hp))],
+        _ => vec![(s5.clone(), Some(s5)), (hp.clone(), Some(hp))],
     };
 
+    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+    if force_direct || !proxy_allowed {
+        candidates.push(("direct".to_string(), None));
+    } else if port_override.is_some() {
+        candidates.extend(proxy_list);
+        candidates.push(("direct".to_string(), None));
+    } else {
+        if !is_host_direct_blocked(&host) {
+            candidates.push(("direct".to_string(), None));
+        }
+        candidates.extend(proxy_list);
+        if candidates.is_empty() {
+            candidates.push(("direct".to_string(), None));
+        }
+    }
+
+    let total_candidates = candidates.len();
     let mut last_err = String::new();
-    for (label, proxy_url) in candidates {
+    for (idx, (label, proxy_url)) in candidates.into_iter().enumerate() {
+        let is_direct_probe = proxy_url.is_none() && idx + 1 < total_candidates;
         let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(90))
             .user_agent("GeminiSidecar/0.1");
-        if let Some(p_url) = proxy_url {
+        if is_direct_probe {
+            builder = builder.connect_timeout(std::time::Duration::from_millis(2500));
+        }
+        if let Some(p_url) = proxy_url.clone() {
             match reqwest::Proxy::all(&p_url) {
                 Ok(px) => builder = builder.proxy(px),
                 Err(e) => {
@@ -1299,6 +1398,9 @@ async fn fetch_bytes_with_smart_proxy(
 
         match req.send().await {
             Ok(resp) => {
+                if proxy_url.is_none() {
+                    clear_host_direct_blocked(&host);
+                }
                 let status = resp.status().as_u16();
                 let ct = resp
                     .headers()
@@ -1310,6 +1412,9 @@ async fn fetch_bytes_with_smart_proxy(
                 return Ok((bytes, status, ct, label));
             }
             Err(e) => {
+                if is_direct_probe && (e.is_connect() || e.is_timeout()) {
+                    mark_host_direct_blocked(&host);
+                }
                 last_err = format!("{} failed: {}", label, e);
             }
         }

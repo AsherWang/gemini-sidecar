@@ -14,7 +14,7 @@ import type {
   SidecarSettings,
 } from "./types";
 
-type TabId = "servers" | "devservers" | "inspector" | "bridge";
+type TabId = "servers" | "devservers" | "inspector" | "bridge" | "guide";
 type ThemeMode = "light" | "dark";
 
 const activeTab = ref<TabId>("servers");
@@ -24,6 +24,7 @@ const themeMode = ref<ThemeMode>(
 const toastMsg = ref<string | null>(null);
 const busyServer = ref<string | null>(null);
 const expandedLogs = ref<Record<string, boolean>>({});
+const copiedSkill = ref(false);
 
 const snapshot = ref<DashboardSnapshot | null>(null);
 
@@ -82,6 +83,12 @@ const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
 const updateProgress = ref<number>(0);
+
+// Google Drive private staging modal state
+const showGDriveModal = ref(false);
+const gdriveJsonInput = ref("");
+const gdriveClientSecretInput = ref("");
+const gdriveAuthorizing = ref(false);
 
 let pollTimer: number | null = null;
 const unlistenFns: UnlistenFn[] = [];
@@ -502,7 +509,11 @@ async function handleCopySkillPrompt() {
   try {
     const prompt = await sidecarApi.getSkillBootstrapPrompt();
     await navigator.clipboard.writeText(prompt);
-    showToast("已复制 Skill 指令");
+    copiedSkill.value = true;
+    window.setTimeout(() => {
+      copiedSkill.value = false;
+    }, 2200);
+    showToast("已复制 Skill 指令，直接发给 Gemini 即可");
   } catch (e) {
     showToast(`复制失败: ${String(e)}`);
   }
@@ -542,6 +553,49 @@ async function handleInstallOrOpenUpdate() {
     installingUpdate.value = false;
     showToast(`${String(e)}，已打开下载页`);
     await sidecarApi.openReleasePage();
+  }
+}
+
+function openGDriveModal() {
+  gdriveJsonInput.value = "";
+  gdriveClientSecretInput.value = "";
+  showGDriveModal.value = true;
+}
+
+async function handleSaveAndAuthorizeGDrive() {
+  if (gdriveAuthorizing.value) return;
+  try {
+    if (gdriveJsonInput.value.trim()) {
+      await sidecarApi.configureGDriveClient(
+        gdriveJsonInput.value,
+        gdriveClientSecretInput.value || undefined
+      );
+    } else if (!snapshot.value?.gdrive.configured) {
+      showToast("请先粘贴 OAuth JSON 或填写 Client ID");
+      return;
+    }
+    gdriveAuthorizing.value = true;
+    showToast("请在弹出的浏览器页面完成 Google Drive 授权...");
+    const status = await sidecarApi.authorizeGDrive();
+    if (snapshot.value) snapshot.value.gdrive = status;
+    showGDriveModal.value = false;
+    showToast(
+      status.userEmail ? `已绑定 ${status.userEmail}` : "Google Drive 授权成功"
+    );
+  } catch (e) {
+    showToast(String(e));
+  } finally {
+    gdriveAuthorizing.value = false;
+  }
+}
+
+async function handleDisconnectGDrive() {
+  try {
+    const status = await sidecarApi.disconnectGDrive();
+    if (snapshot.value) snapshot.value.gdrive = status;
+    showToast("已断开 Google Drive 绑定");
+  } catch (e) {
+    showToast(`断开失败: ${String(e)}`);
   }
 }
 
@@ -654,24 +708,21 @@ function formatTime(iso: string): string {
           </span>
           <span v-if="updateStatus?.hasUpdate" class="drawer-badge active-pill">NEW</span>
         </button>
-      </nav>
 
-      <!-- Compact Single-Line Proxy Status Pill -->
-      <button class="drawer-proxy-pill" title="点击配置本地代理" @click="activeTab = 'bridge'">
-        <span
-          :class="[
-            'status-dot',
-            snapshot?.settings.proxy.enabled ? 'dot-connected' : 'dot-disabled',
-          ]"
-        ></span>
-        <span class="mono">
-          {{
-            snapshot?.settings.proxy.enabled
-              ? `${snapshot.settings.proxy.host}:${snapshot.settings.proxy.port}`
-              : "代理已关闭"
-          }}
-        </span>
-      </button>
+        <button
+          :class="['drawer-item', { active: activeTab === 'guide' }]"
+          @click="activeTab = 'guide'"
+        >
+          <span class="item-lead">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+              <path
+                d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"
+              />
+            </svg>
+            <span>如何开始</span>
+          </span>
+        </button>
+      </nav>
     </aside>
 
     <!-- Workspace Canvas -->
@@ -1128,7 +1179,53 @@ function formatTime(iso: string): string {
               </div>
               <div class="bar-actions">
                 <button @click="handleInjectBridge">刷新桥接</button>
-                <button class="btn-tonal" @click="handleCopySkillPrompt">复制 Skill</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 1.5: Google Drive Private Staging (Single-Row Compact) -->
+          <div class="m3-card setting-section">
+            <div class="card-header">
+              <div class="title-cluster">
+                <div class="icon-squircle sm hue-coral">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                    <path
+                      d="M19.35 10.04A7.49 7.49 0 0012 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 000 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"
+                    />
+                  </svg>
+                </div>
+                <span class="card-title">云盘中转</span>
+                <span
+                  v-if="snapshot?.gdrive.authorized"
+                  class="chip chip-pill chip-connected mono"
+                >
+                  <span class="status-dot dot-connected"></span>
+                  {{ snapshot.gdrive.userEmail || "已授权" }}
+                </span>
+                <span v-else class="meta-tag">
+                  {{ snapshot?.gdrive.configured ? "待浏览器授权" : "未绑定" }}
+                </span>
+              </div>
+              <div class="bar-actions">
+                <button
+                  v-if="snapshot?.gdrive.authorized"
+                  @click="openGDriveModal"
+                >
+                  换绑
+                </button>
+                <button
+                  v-if="snapshot?.gdrive.authorized || snapshot?.gdrive.configured"
+                  @click="handleDisconnectGDrive"
+                >
+                  解绑
+                </button>
+                <button
+                  v-if="!snapshot?.gdrive.authorized"
+                  class="btn-tonal"
+                  @click="openGDriveModal"
+                >
+                  {{ snapshot?.gdrive.configured ? "去授权" : "绑定账号" }}
+                </button>
               </div>
             </div>
           </div>
@@ -1145,6 +1242,7 @@ function formatTime(iso: string): string {
                   </svg>
                 </div>
                 <span class="card-title">本地代理</span>
+                <span class="meta-tag">直连优先 · 失败自动回退</span>
               </div>
               <label class="m3-switch">
                 <input type="checkbox" v-model="settingsDraft.proxy.enabled" />
@@ -1306,6 +1404,66 @@ function formatTime(iso: string): string {
                 >
                   <span>{{ checkingUpdate ? "检查中..." : "检查更新" }}</span>
                 </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: GETTING STARTED -->
+        <section v-if="activeTab === 'guide'" class="pane">
+          <header class="top-app-bar">
+            <h1 class="gradient-heading">如何开始</h1>
+          </header>
+
+          <div class="m3-card guide-card">
+            <div class="guide-step">
+              <div class="icon-squircle sm hue-blue guide-num">1</div>
+              <div class="guide-body">
+                <div class="guide-title">复制专属 Skill 指令</div>
+                <div class="guide-desc">
+                  点击右侧按钮复制初始化指令（桥接脚本已在启动时自动就绪）。
+                </div>
+              </div>
+              <button class="btn-filled" @click="handleCopySkillPrompt">
+                <svg
+                  v-if="!copiedSkill"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                >
+                  <path
+                    d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"
+                  />
+                </svg>
+                <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
+                </svg>
+                <span>{{ copiedSkill ? "已复制" : "复制 Skill" }}</span>
+              </button>
+            </div>
+
+            <div class="guide-divider"></div>
+
+            <div class="guide-step">
+              <div class="icon-squircle sm hue-violet guide-num">2</div>
+              <div class="guide-body">
+                <div class="guide-title">发送给 Gemini 桌面端</div>
+                <div class="guide-desc">
+                  打开 Windows Gemini 应用新建对话，粘贴并发送刚才复制的内容，让 Gemini 保存该技能（仅首次需执行一次）。
+                </div>
+              </div>
+            </div>
+
+            <div class="guide-divider"></div>
+
+            <div class="guide-step">
+              <div class="icon-squircle sm hue-emerald guide-num">3</div>
+              <div class="guide-body">
+                <div class="guide-title">保持常驻，无感调用</div>
+                <div class="guide-desc">
+                  后续只要 Sidecar 在托盘运行，你在 Gemini 对话中执行 Git、开发服或外部 MCP 工具都会自动静默完成；在此增删 MCP 服务实时生效，无需再次复制 Skill。
+                </div>
               </div>
             </div>
           </div>
@@ -1523,6 +1681,71 @@ function formatTime(iso: string): string {
         </div>
       </div>
     </div>
+
+    <!-- DIALOG 4: GOOGLE DRIVE PRIVATE STAGING OAUTH -->
+    <div
+      v-if="showGDriveModal"
+      class="m3-scrim"
+      @click.self="!gdriveAuthorizing && (showGDriveModal = false)"
+    >
+      <div class="m3-dialog">
+        <div class="dialog-header">
+          <h2>绑定 Google Drive 私有中转</h2>
+          <button
+            class="btn-icon sm"
+            :disabled="gdriveAuthorizing"
+            @click="showGDriveModal = false"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div class="dialog-body">
+          <details class="stderr-drawer" style="margin: 0 0 12px">
+            <summary>如何获取桌面端 OAuth JSON（只需一次）</summary>
+            <div class="param-row" style="margin-top: 8px; font-size: 12px; line-height: 1.6">
+              1. 在 Google Cloud Console 启用 <b>Google Drive API</b>。<br />
+              2. 在 OAuth 同意屏幕（Audience）将发布状态设为 <b>In production</b>（个人自用无需提交审核，可避免 7 天重新登录）。<br />
+              3. 在「凭据」中创建 <b>OAuth 客户端 ID → 桌面应用 (Desktop app)</b>，下载 JSON 并粘贴到下方。
+            </div>
+          </details>
+
+          <label class="m3-label">粘贴下载的 OAuth JSON 内容（或仅填 Client ID）</label>
+          <textarea
+            v-model="gdriveJsonInput"
+            rows="5"
+            class="mono"
+            :placeholder="
+              snapshot?.gdrive.configured
+                ? `已配置 (${snapshot.gdrive.clientIdPreview})，留空可直接重新授权`
+                : '粘贴 client_secret_*.json 完整内容，或直接填写 Client ID'
+            "
+          ></textarea>
+
+          <div
+            v-if="gdriveJsonInput.trim() && !gdriveJsonInput.trim().startsWith('{')"
+            style="margin-top: 10px"
+          >
+            <label class="m3-label">Client Secret</label>
+            <input v-model="gdriveClientSecretInput" type="password" class="mono" />
+          </div>
+        </div>
+
+        <div class="dialog-footer">
+          <span class="meta-tag">直连优先，不通时自动回退本地代理</span>
+          <div class="bar-actions">
+            <button :disabled="gdriveAuthorizing" @click="showGDriveModal = false">取消</button>
+            <button
+              class="btn-filled"
+              :disabled="gdriveAuthorizing"
+              @click="handleSaveAndAuthorizeGDrive"
+            >
+              <span>{{ gdriveAuthorizing ? "等待浏览器授权..." : "浏览器授权" }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1644,22 +1867,7 @@ function formatTime(iso: string): string {
   color: var(--status-ok-fg);
 }
 
-.drawer-proxy-pill {
-  width: 100%;
-  height: 36px;
-  padding: 0 12px;
-  border-radius: var(--md-shape-full);
-  background: var(--surface-canvas);
-  border: 1px solid var(--border-card);
-  justify-content: flex-start;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
 
-.drawer-proxy-pill:hover {
-  background: var(--surface-card-hover);
-}
 
 /* Inset Workspace Canvas */
 .m3-workspace {
@@ -2403,5 +2611,44 @@ function formatTime(iso: string): string {
   color: var(--text-secondary);
   margin-top: 4px;
   line-height: 1.45;
+}
+
+.guide-card {
+  padding: 20px 22px;
+}
+
+.guide-step {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.guide-num {
+  font-size: 13.5px;
+  font-weight: 750;
+}
+
+.guide-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.guide-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.guide-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  line-height: 1.5;
+}
+
+.guide-divider {
+  height: 1px;
+  background: var(--border-card);
+  margin: 16px 0;
 }
 </style>

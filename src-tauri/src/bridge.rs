@@ -565,6 +565,7 @@ Use Gemini Sidecar whenever calling local MCP tools, running host Git/Cargo/Node
    ```
    For large payloads, write JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
 4. **Multimodal & Large Outputs**: Images (`image/*`) and large text outputs (`>32 KB`) are automatically saved to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\` and their exact file paths are printed so you can inspect them directly.
-5. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active; ask follow-ups in plain text. Avoid synthetic unvisited `://` URLs inside `client:*` arguments (use `proxyPort` numbers instead).
+5. **Cloud-to-Local Binary & Image Asset Transfer (`core-net / pull_drive_file`)**: When delivering Cloud-generated images (`image_gen`) or binary files (`.zip`, `.xlsx`, `.pptx`, `.pdf`) to local Windows folders, upload privately to Google Drive (`_gemini_staging` folder — NEVER open public sharing via `drive-share`!), then pull directly to local disk via `& "$env:HOME\sidecar\gsc.ps1" call core-net pull_drive_file '{"fileId":"<id>","destPath":"D:/...","extractZip":false,"deleteAfterPull":true}'` (for multiple images, zip them first and pass `extractZip: true`; Sidecar probes Direct connection first with automatic proxy fallback and deletes the temporary Drive file after verification).
+6. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active; ask follow-ups in plain text. Avoid synthetic unvisited `://` URLs inside `client:*` arguments (use `proxyPort` numbers instead).
 ```"#.to_string()
 }

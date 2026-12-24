@@ -25,7 +25,7 @@ The official Windows Gemini Desktop App executes local commands inside a restric
 - **In-Process Rust Native Built-ins (`<1ms` latency)**:
   - `core-git`: Language-agnostic Git (`status`, `diff`, `log`, `branch`, `stash`, `fetch`, `pull`, `commit`, `push`, `clone` — works for Frontend, Rust, Python, Godot, Unity; `--force` blocked).
   - `core-devserver`: Stateful DevServer & Task Runner bound to **Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** — zero orphaned `esbuild`/`node` processes locking ports on stop or exit.
-  - `core-net`: Smart proxy-aware single/batch downloader (`download_assets`), `http_fetch`, and binary header image dimension prober (`PNG`/`JPEG`/`GIF`/`WebP`) with automatic `SOCKS5h -> HTTP` negotiation and domain bypass rules.
+  - `core-net`: **Direct-first (`2.5s` probe + 10-min per-host cache) with automatic `SOCKS5h -> HTTP` local proxy fallback** — includes `pull_drive_file` (private Google Drive staging pull + optional `.zip` extraction + automatic Drive cleanup with zero public link sharing), single/batch `download_assets`, `http_fetch`, and binary header image dimension prober (`PNG`/`JPEG`/`GIF`/`WebP`).
 - **One-Click Existing MCP Config Import**:
   - Instantly scan and import configured MCP servers from **Antigravity (`~/.gemini/config/mcp_config.json`)**, **Cursor (`~/.cursor/mcp.json`)**, **Claude Desktop**, and legacy `mcp-hub`.
 - **Per-Server Local Proxy & Toolchain Auto-Discovery**:
@@ -58,7 +58,7 @@ pnpm tauri build
 ## Connecting Gemini Desktop App (One-Time Setup)
 
 1. Launch **Gemini Sidecar** — it automatically injects `gsc.ps1` into `%USERPROFILE%\.gemini\users\*`.
-2. Open the **偏好设置 (Preferences)** tab and click **"复制 Skill"**.
+2. Open the **如何开始 (Getting Started)** tab at the bottom of the left sidebar and click **"复制 Skill"**.
 3. Paste the copied prompt into a Gemini chat once to save the `@gemini-sidecar` skill. Any MCP server you toggle or import in the GUI becomes immediately usable in Gemini with zero `SKILL.md` edits!
 
 ## License

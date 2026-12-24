@@ -112,6 +112,13 @@ export interface ImportCandidate {
   servers: McpServerSpec[];
 }
 
+export interface GDriveAuthStatus {
+  configured: boolean;
+  authorized: boolean;
+  userEmail: string | null;
+  clientIdPreview: string | null;
+}
+
 export interface DashboardSnapshot {
   dataDir: string;
   settings: SidecarSettings;
@@ -120,6 +127,7 @@ export interface DashboardSnapshot {
   devServers: DevServerInfo[];
   callLogs: CallLogEntry[];
   bridges: BridgeTargetStatus[];
+  gdrive: GDriveAuthStatus;
 }
 
 export interface AppUpdateStatus {

@@ -3,6 +3,7 @@ import type {
   AppUpdateStatus,
   BridgeTargetStatus,
   DashboardSnapshot,
+  GDriveAuthStatus,
   DevServerInfo,
   ImportCandidate,
   McpServerSpec,
@@ -131,6 +132,24 @@ export const sidecarApi = {
   async openReleasePage(): Promise<void> {
     return invoke<void>("open_release_page");
   },
+
+  async configureGDriveClient(
+    rawInput: string,
+    clientSecret?: string
+  ): Promise<GDriveAuthStatus> {
+    return invoke<GDriveAuthStatus>("configure_gdrive_client", {
+      rawInput,
+      clientSecret: clientSecret || null,
+    });
+  },
+
+  async authorizeGDrive(): Promise<GDriveAuthStatus> {
+    return invoke<GDriveAuthStatus>("authorize_gdrive");
+  },
+
+  async disconnectGDrive(): Promise<GDriveAuthStatus> {
+    return invoke<GDriveAuthStatus>("disconnect_gdrive");
+  },
 };
 
 function createBrowserPreviewMock(): DashboardSnapshot {
@@ -175,5 +194,11 @@ function createBrowserPreviewMock(): DashboardSnapshot {
     devServers: [],
     callLogs: [],
     bridges: [],
+    gdrive: {
+      configured: false,
+      authorized: false,
+      userEmail: null,
+      clientIdPreview: null,
+    },
   };
 }

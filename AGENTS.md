@@ -29,7 +29,8 @@ node scripts/generate-icons.mjs
 
 ### 核心模块职责
 - `src-tauri/src/win_job.rs`：RAII `WinJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `taskkill /T /F`，确保退出或停止时整棵孙子进程树零残留。
-- `src-tauri/src/builtins.rs`：3 个进程内模块——`core-net`（纯 Rust `reqwest` + `rustls`，`SOCKS5h -> HTTP -> 直连` 自动协商下载与图片尺寸探测，无外部依赖）、`core-git`（调度宿主机 `git.exe` 以复用 SSH 密钥、凭据管理器与 Git 钩子，拦截 `--force`）、`core-devserver`（常驻开发服托管与一次性 `run_task` 执行器）。
+- `src-tauri/src/builtins.rs`：3 个进程内模块——`core-net`（纯 Rust `reqwest` + `rustls`，**直连优先 2.5s 握手探测 + 10 分钟主机级不可达缓存 + 自动回退本地 `SOCKS5h/HTTP` 代理**，含 `pull_drive_file` 私有云盘拉取/解压/阅后即焚、远程下载与图片尺寸探测）、`core-git`（调度宿主机 `git.exe` 以复用 SSH 密钥、凭据管理器与 Git 钩子，拦截 `--force`）、`core-devserver`（常驻开发服托管与一次性 `run_task` 执行器）。
+- `src-tauri/src/gdrive.rs`：本地回环 Google Drive OAuth 2.0 授权（`%LOCALAPPDATA%\GeminiSidecar\gdrive_auth.json` 持久化与 `refresh_token` 自动续期），支持按私有 `fileId` 直拉文件、自动解压 `.zip` 并在校验落盘后自动删除云盘临时中转文件（无需开放公开外链）。
 - `src-tauri/src/mcp_client.rs`：外部 `stdio` 与 `streamable-http` MCP 连接池（支持单服务独立代理开关、`stderr` 尾部捕获、超时 `notifications/cancelled`）。
 - `src-tauri/src/config.rs`：`%LOCALAPPDATA%\GeminiSidecar` 原子配置读写（含 `.bak` 快照）、宿主机工具链自动探测、Antigravity / Cursor / Claude Desktop 配置一键扫描导入。
 - `src-tauri/src/bridge.rs`：沙箱目录探测、`gsc.ps1` 注入、退避式无锁 IPC 循环、动态 Skill 初始化提示词生成。
@@ -40,7 +41,7 @@ node scripts/generate-icons.mjs
 1. **通用开源红线**：仓库内严禁硬编码任何特定公司域名、内部私有路径或业务脚本；更新源仓库标识统一从 `Cargo.toml` 元数据动态派生。
 2. **极简低文字密度 UI 红线**：
    - 保持 Google Material You **Gemini Daylight**（冰蓝底壳 `#eef3fa` + 纯白内嵌圆角画布 + 极光渐变 + 语义彩色圆角图标块）默认主题与 **Ocean Slate Dark**（`#151c2c`）一键切换。
-   - **严禁堆砌说明性长段落**：保持 `216px` 窄侧栏与四字中文导航（`MCP 服务` / `驻留进程` / `调用记录` / `偏好设置`），顶栏不写技术副标题；`驻留进程` 不放手动路径启动表单；工具详情按钮保持圆圈信息图标 `ⓘ`（点击打开**只读**的方法与结构化参数说明弹窗，**不放** JSON 输入框与运行按钮）；`调用记录` 保持单行折叠流；路径列表浓缩为悬停看完整路径的状态胶囊。
+   - **严禁堆砌说明性长段落**：保持 `216px` 窄侧栏与四字中文导航（`MCP 服务` / `驻留进程` / `调用记录` / `偏好设置` / `如何开始`），顶栏不写技术副标题；首次复制 Skill 指引统一放在底部 `如何开始` 页签（`偏好设置` 中不重复放置）；`驻留进程` 不放手动路径启动表单；工具详情按钮保持圆圈信息图标 `ⓘ`（点击打开**只读**的方法与结构化参数说明弹窗，**不放** JSON 输入框与运行按钮）；`调用记录` 保持单行折叠流；路径列表浓缩为悬停看完整路径的状态胶囊。
 3. **互补镂空图标与缓存红线**：
    - 应用、托盘与侧栏图标为**实心正圆 + 中心真实透明（`alpha = 0` / SVG `evenodd`）C1 连续 Gemini 四芒内凹菱形负空间镂空**，四向色彩严格对齐官方 Gemini 四色（上红 `#F23E34`、左黄 `#FFBC00`、下绿 `#1CB054`、右 Gemini 蓝 `#2B80FF`），统一由 `scripts/generate-icons.mjs` 生成。
    - 必须保留 `src-tauri/build.rs` 中的 `cargo:rerun-if-changed=icons/*` 以及 `lib.rs` 中的 `include_bytes!` 依赖追踪与 `main_win.set_icon` 运行时注入，防止 Cargo 过程宏增量缓存或 Windows Explorer `iconcache.db` 导致任务栏图标不刷新。
@@ -54,8 +55,9 @@ node scripts/generate-icons.mjs
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
 - [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
-- [x] Material You 明暗双主题重构、低文字密度减法改版、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
-- [x] 接入复用本地代理的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线，已推送 `v0.1.0` 标签触发首个正式版 Release。
+- [x] Material You 明暗双主题重构、低文字密度减法改版（移除左下角冗余代理胶囊，新增底部 `如何开始` 引导页签）、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
+- [x] 接入直连优先 + 本地代理回退的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0`）。
+- [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + ZIP 自动解压 + 落盘后自动清理云盘临时文件，彻底告别开放公开下载链接）。
 - [x] `README.md` 已补充醒目的 AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
 
 ## 5. 下一步待办（按优先级排序）
