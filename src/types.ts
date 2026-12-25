@@ -27,6 +27,7 @@ export interface BuiltinModulesConfig {
 }
 
 export interface SidecarSettings {
+  launchAtLogin: boolean;
   minimizeToTray: boolean;
   autoInjectBridge: boolean;
   spillThresholdChars: number;

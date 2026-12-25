@@ -622,16 +622,30 @@ pub fn builtin_net_tools() -> Vec<McpToolSchema> {
         },
         McpToolSchema {
             name: "pull_drive_file".to_string(),
-            description: "Download a private Google Drive staging file by fileId directly to a local path (Direct-first with automatic proxy fallback, optional ZIP extraction, and automatic Drive file deletion after verification — zero public link sharing needed).".to_string(),
+            description: "Download one or multiple private Google Drive staging files directly to local disk (Direct-first with automatic proxy fallback, optional ZIP extraction, and automatic Drive file deletion after verification — zero public link sharing needed).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "fileId": { "type": "string", "description": "Google Drive file ID" },
-                    "destPath": { "type": "string", "description": "Local file path (or target folder when extractZip=true)" },
-                    "extractZip": { "type": "boolean", "description": "Automatically extract ZIP archive into destPath (default false)" },
-                    "deleteAfterPull": { "type": "boolean", "description": "Automatically delete temporary staging file from Google Drive after local write succeeds (default true)" }
-                },
-                "required": ["fileId", "destPath"]
+                    "fileId": { "type": "string", "description": "Single Google Drive file ID" },
+                    "fileIds": { "type": "array", "items": { "type": "string" }, "description": "Batch Google Drive file IDs downloaded concurrently into destDir (or destPath folder) preserving Drive filenames" },
+                    "items": {
+                        "type": "array",
+                        "description": "Batch items with optional custom filename or destPath",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fileId": { "type": "string" },
+                                "filename": { "type": "string" },
+                                "destPath": { "type": "string" }
+                            },
+                            "required": ["fileId"]
+                        }
+                    },
+                    "destPath": { "type": "string", "description": "Local target file path (or target directory when extractZip=true or fileIds is used)" },
+                    "destDir": { "type": "string", "description": "Target directory for batch fileIds / items" },
+                    "extractZip": { "type": "boolean", "description": "Automatically extract ZIP archive into destination folder (default false)" },
+                    "deleteAfterPull": { "type": "boolean", "description": "Automatically delete temporary staging file(s) from Google Drive after local write succeeds (default true)" }
+                }
             }),
         },
     ]
@@ -1024,14 +1038,6 @@ pub async fn execute_builtin_net(
             Ok(json!({ "images": out }))
         }
         "pull_drive_file" => {
-            let file_id = args
-                .get("fileId")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'fileId'")?;
-            let dest_path = args
-                .get("destPath")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'destPath'")?;
             let extract_zip = args
                 .get("extractZip")
                 .and_then(|v| v.as_bool())
@@ -1040,6 +1046,62 @@ pub async fn execute_builtin_net(
                 .get("deleteAfterPull")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let dest_dir = args
+                .get("destDir")
+                .or_else(|| args.get("destPath"))
+                .and_then(|v| v.as_str());
+
+            if let Some(raw_items) = args.get("items").and_then(|v| v.as_array()) {
+                let batch: Vec<crate::gdrive::BatchDrivePullItem> = raw_items
+                    .iter()
+                    .filter_map(|it| {
+                        let fid = it.get("fileId")?.as_str()?.to_string();
+                        Some(crate::gdrive::BatchDrivePullItem {
+                            file_id: fid,
+                            dest_path: it.get("destPath").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            filename: it.get("filename").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        })
+                    })
+                    .collect();
+                return crate::gdrive::pull_private_drive_batch(
+                    batch,
+                    dest_dir,
+                    extract_zip,
+                    delete_after_pull,
+                    &settings.proxy,
+                )
+                .await;
+            }
+
+            if let Some(raw_ids) = args.get("fileIds").and_then(|v| v.as_array()) {
+                let batch: Vec<crate::gdrive::BatchDrivePullItem> = raw_ids
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|fid| crate::gdrive::BatchDrivePullItem {
+                        file_id: fid.to_string(),
+                        dest_path: None,
+                        filename: None,
+                    })
+                    .collect();
+                return crate::gdrive::pull_private_drive_batch(
+                    batch,
+                    dest_dir,
+                    extract_zip,
+                    delete_after_pull,
+                    &settings.proxy,
+                )
+                .await;
+            }
+
+            let file_id = args
+                .get("fileId")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'fileId' (or batch 'fileIds' / 'items')")?;
+            let dest_path = args
+                .get("destPath")
+                .or_else(|| args.get("destDir"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'destPath'")?;
             crate::gdrive::pull_private_drive_file(
                 file_id,
                 dest_path,

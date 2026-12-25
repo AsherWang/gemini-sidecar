@@ -534,18 +534,24 @@ impl ExternalMcpPool {
         settings: &SidecarSettings,
         discovered: &ToolchainPaths,
     ) -> Result<ActiveSession, String> {
+        let mut stale_stdio: Option<Arc<StdioSession>> = None;
         {
-            let guard = self.sessions.lock().await;
+            let mut guard = self.sessions.lock().await;
             if let Some(existing) = guard.get(&spec.name) {
                 match existing {
                     ActiveSession::Stdio(s) => {
                         if s.is_alive().await {
                             return Ok(ActiveSession::Stdio(Arc::clone(s)));
                         }
+                        stale_stdio = Some(Arc::clone(s));
+                        guard.remove(&spec.name);
                     }
                     ActiveSession::Http(h) => return Ok(ActiveSession::Http(Arc::clone(h))),
                 }
             }
+        }
+        if let Some(dead) = stale_stdio {
+            dead.shutdown().await;
         }
 
         let connected = match spec.transport {
@@ -595,9 +601,33 @@ impl ExternalMcpPool {
             "name": tool,
             "arguments": arguments
         });
-        match session {
-            ActiveSession::Stdio(s) => s.request("tools/call", params, timeout_ms).await,
-            ActiveSession::Http(h) => h.request("tools/call", params).await,
+
+        let first_attempt = match &session {
+            ActiveSession::Stdio(s) => s.request("tools/call", params.clone(), timeout_ms).await,
+            ActiveSession::Http(h) => h.request("tools/call", params.clone()).await,
+        };
+
+        match first_attempt {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                let should_reconnect = match &session {
+                    ActiveSession::Stdio(s) => {
+                        !s.is_alive().await || is_stdio_transport_broken(&err)
+                    }
+                    ActiveSession::Http(_) => is_http_session_expired(&err),
+                };
+                if !should_reconnect {
+                    return Err(err);
+                }
+
+                // Transparently heal crashed / post-sleep broken MCP session and retry once
+                self.disconnect(&spec.name).await;
+                let fresh = self.ensure_connected(spec, settings, discovered).await?;
+                match fresh {
+                    ActiveSession::Stdio(s) => s.request("tools/call", params, timeout_ms).await,
+                    ActiveSession::Http(h) => h.request("tools/call", params).await,
+                }
+            }
         }
     }
 
@@ -767,5 +797,31 @@ fn resolve_program_with_toolchains(
             .or_else(|| discovered.python_path.clone())
             .unwrap_or_else(|| raw_cmd.to_string()),
         _ => raw_cmd.to_string(),
+    }
+}
+
+fn is_stdio_transport_broken(err: &str) -> bool {
+    err.contains("Write failed:")
+        || err.contains("Request channel closed")
+        || err.contains("Stdio stream closed")
+}
+
+fn is_http_session_expired(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    (err.contains("HTTP 404") || err.contains("HTTP 410"))
+        || (err.contains("HTTP 400") && lower.contains("session"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transport_broken_detection() {
+        assert!(is_stdio_transport_broken("[dd] Write failed: broken pipe"));
+        assert!(is_stdio_transport_broken("[dd] Request channel closed"));
+        assert!(is_stdio_transport_broken("[dd] Stdio stream closed"));
+        assert!(!is_stdio_transport_broken("[dd] Request 'tools/call' timed out after 90000ms"));
+        assert!(!is_stdio_transport_broken("Invalid argument 'url'"));
     }
 }

@@ -43,6 +43,7 @@ pub struct SidecarHub {
     pub mcp_pool: ExternalMcpPool,
     pub dev_servers: DevServerManager,
     pub call_logs: Mutex<VecDeque<CallLogEntry>>,
+    app_handle: std::sync::OnceLock<tauri::AppHandle>,
 }
 
 impl SidecarHub {
@@ -57,6 +58,17 @@ impl SidecarHub {
             mcp_pool: ExternalMcpPool::default(),
             dev_servers: DevServerManager::default(),
             call_logs: Mutex::new(VecDeque::with_capacity(200)),
+            app_handle: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn bind_app_handle(&self, handle: tauri::AppHandle) {
+        let _ = self.app_handle.set(handle);
+    }
+
+    pub fn emit_state_changed(&self) {
+        if let Some(app) = self.app_handle.get() {
+            let _ = app.emit("sidecar-state-changed", ());
         }
     }
 
@@ -64,6 +76,7 @@ impl SidecarHub {
         *self.settings.lock().await = load_settings();
         *self.servers.lock().await = load_servers();
         *self.discovered_toolchains.lock().await = discover_toolchains();
+        self.emit_state_changed();
     }
 
     pub async fn all_server_statuses(&self) -> Vec<ServerRuntimeStatus> {
@@ -403,11 +416,14 @@ impl SidecarHub {
     }
 
     async fn push_call_log(&self, entry: CallLogEntry) {
-        let mut guard = self.call_logs.lock().await;
-        if guard.len() >= 200 {
-            guard.pop_back();
+        {
+            let mut guard = self.call_logs.lock().await;
+            if guard.len() >= 200 {
+                guard.pop_back();
+            }
+            guard.push_front(entry);
         }
-        guard.push_front(entry);
+        self.emit_state_changed();
     }
 
     pub async fn shutdown_all(&self) {
@@ -473,10 +489,13 @@ async fn disconnect_gdrive() -> Result<GDriveAuthStatus, String> {
 #[tauri::command]
 async fn update_settings(
     hub: State<'_, Arc<SidecarHub>>,
-    settings: SidecarSettings,
+    mut settings: SidecarSettings,
 ) -> Result<SidecarSettings, String> {
+    crate::config::sync_autostart_registry(settings.launch_at_login)?;
+    settings.launch_at_login = crate::config::is_autostart_registered();
     save_settings(&settings)?;
     *hub.settings.lock().await = settings.clone();
+    hub.emit_state_changed();
     Ok(settings)
 }
 
@@ -903,8 +922,46 @@ async fn open_gcloud_console(page: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let p_http = concat!("http:", "//");
+    let p_https = concat!("https:", "//");
+    if (!trimmed.starts_with(p_http) && !trimmed.starts_with(p_https))
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("仅允许在浏览器中打开 HTTP/HTTPS 地址".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn show_and_focus_main_window(app_handle: &tauri::AppHandle) {
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    let _ = app_handle.emit("sidecar-window-visibility", true);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Single-instance guard: if already running, wake existing tray window and exit cleanly
+    let Some(instance_guard) = crate::win_job::SingleInstanceGuard::try_acquire() else {
+        return;
+    };
+    let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
+
     let hub = Arc::new(SidecarHub::new());
 
     tauri::Builder::default()
@@ -913,6 +970,14 @@ pub fn run() {
         .setup({
             let hub = Arc::clone(&hub);
             move |app| {
+                hub.bind_app_handle(app.handle().clone());
+
+                let app_for_focus = app.handle().clone();
+                instance_guard.spawn_focus_listener(move || {
+                    show_and_focus_main_window(&app_for_focus);
+                });
+                app.manage(instance_guard);
+
                 // Auto-inject gsc.ps1 into discovered ~/.gemini/users/* sandboxes on startup
                 let auto_inject = tauri::async_runtime::block_on(async {
                     hub.settings.lock().await.auto_inject_bridge
@@ -960,21 +1025,13 @@ pub fn run() {
                     .tooltip("Gemini Sidecar — Local MCP & Dev Companion")
                     .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                         "show" => {
-                            if let Some(win) = app_handle.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
+                            show_and_focus_main_window(app_handle);
                         }
                         "reinject" => {
                             let _ = inject_bridges();
                         }
                         "check_update" => {
-                            if let Some(win) = app_handle.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
+                            show_and_focus_main_window(app_handle);
                             let _ = app_handle.emit("sidecar-tray-check-update", ());
                         }
                         "quit" => {
@@ -993,12 +1050,7 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            let app_handle = tray.app_handle();
-                            if let Some(win) = app_handle.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
+                            show_and_focus_main_window(tray.app_handle());
                         }
                     });
 
@@ -1010,6 +1062,10 @@ pub fn run() {
                 let runtime_icon = tauri::include_image!("icons/128x128@2x.png");
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.set_icon(runtime_icon.clone());
+                    if start_minimized {
+                        let _ = main_win.hide();
+                        let _ = app.emit("sidecar-window-visibility", false);
+                    }
                 }
                 tray_builder = tray_builder.icon(runtime_icon);
                 let _ = tray_builder.build(app)?;
@@ -1027,6 +1083,7 @@ pub fn run() {
                     if minimize {
                         api.prevent_close();
                         let _ = window.hide();
+                        let _ = window.app_handle().emit("sidecar-window-visibility", false);
                     } else {
                         let hub_exit = Arc::clone(&hub);
                         tauri::async_runtime::block_on(async move {
@@ -1058,6 +1115,7 @@ pub fn run() {
             authorize_gdrive,
             disconnect_gdrive,
             open_gcloud_console,
+            open_external_url,
             check_app_update,
             install_app_update,
             open_release_page,

@@ -68,6 +68,8 @@ impl Default for BuiltinModulesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSettings {
+    #[serde(default)]
+    pub launch_at_login: bool,
     pub minimize_to_tray: bool,
     pub auto_inject_bridge: bool,
     pub spill_threshold_chars: usize,
@@ -79,6 +81,7 @@ pub struct SidecarSettings {
 impl Default for SidecarSettings {
     fn default() -> Self {
         Self {
+            launch_at_login: false,
             minimize_to_tray: true,
             auto_inject_bridge: true,
             spill_threshold_chars: 32_000,

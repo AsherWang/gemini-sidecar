@@ -450,23 +450,67 @@ pub async fn ensure_valid_access_token(proxy_cfg: &ProxySettings) -> Result<Stri
     Ok(access_token)
 }
 
-pub async fn pull_private_drive_file(
+#[derive(Debug, Clone)]
+pub struct BatchDrivePullItem {
+    pub file_id: String,
+    pub dest_path: Option<String>,
+    pub filename: Option<String>,
+}
+
+async fn fetch_drive_file_name(
+    token: &str,
     file_id: &str,
-    dest_path: &str,
+    proxy_cfg: &ProxySettings,
+) -> Option<String> {
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), format!("Bearer {}", token));
+    let meta_url = format!(
+        "{}/files/{}?fields=name&supportsAllDrives=true",
+        google_drive_api_base(),
+        percent_encode(file_id)
+    );
+    let Ok((bytes, status, _, _)) = fetch_bytes_with_smart_proxy(
+        &meta_url,
+        "GET",
+        &headers,
+        None,
+        proxy_cfg,
+        None,
+        false,
+    )
+    .await
+    else {
+        return None;
+    };
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let raw_name = val.get("name")?.as_str()?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some(sanitized)
+}
+
+async fn pull_single_with_token(
+    token: &str,
+    clean_id: &str,
+    target_path: &Path,
     extract_zip: bool,
     delete_after_pull: bool,
     proxy_cfg: &ProxySettings,
 ) -> Result<Value, String> {
-    let clean_id = file_id.trim();
-    if clean_id.is_empty() {
-        return Err("Missing 'fileId'".into());
-    }
-    let clean_dest = dest_path.trim();
-    if clean_dest.is_empty() {
-        return Err("Missing 'destPath'".into());
-    }
-
-    let token = ensure_valid_access_token(proxy_cfg).await?;
     let mut headers = HashMap::new();
     headers.insert("Authorization".to_string(), format!("Bearer {}", token));
 
@@ -486,24 +530,27 @@ pub async fn pull_private_drive_file(
         false,
     )
     .await
-    .map_err(|e| format!("下载云盘文件失败: {}", e))?;
+    .map_err(|e| format!("下载云盘文件失败 ({}): {}", clean_id, e))?;
 
     if !(200..300).contains(&status) {
         return Err(format!(
-            "Google Drive 下载返回 HTTP {}: {}",
+            "Google Drive 下载 ({}) 返回 HTTP {}: {}",
+            clean_id,
             status,
             String::from_utf8_lossy(&bytes)
         ));
     }
     if bytes.is_empty() {
-        return Err("下载到的云盘文件为空 (0 bytes)，已中止写入并保留云盘原文件".into());
+        return Err(format!(
+            "下载到的云盘文件 ({}) 为空 (0 bytes)，已中止写入并保留云盘原文件",
+            clean_id
+        ));
     }
 
     let byte_len = bytes.len();
-    let target_path = PathBuf::from(clean_dest);
 
     if extract_zip {
-        fs::create_dir_all(&target_path).map_err(|e| e.to_string())?;
+        fs::create_dir_all(target_path).map_err(|e| e.to_string())?;
         let tmp_zip = app_data_dir().join(format!("staging_{}.zip", clean_id));
         fs::write(&tmp_zip, &bytes).map_err(|e| e.to_string())?;
 
@@ -530,10 +577,10 @@ pub async fn pull_private_drive_file(
             }
         }
     } else {
-        if let Some(parent) = Path::new(&target_path).parent() {
+        if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::write(&target_path, &bytes).map_err(|e| e.to_string())?;
+        fs::write(target_path, &bytes).map_err(|e| e.to_string())?;
     }
 
     let mut deleted_from_drive = false;
@@ -581,5 +628,152 @@ pub async fn pull_private_drive_file(
         "extractedZip": extract_zip,
         "deletedFromDrive": deleted_from_drive,
         "deleteWarning": delete_warning,
+    }))
+}
+
+pub async fn pull_private_drive_file(
+    file_id: &str,
+    dest_path: &str,
+    extract_zip: bool,
+    delete_after_pull: bool,
+    proxy_cfg: &ProxySettings,
+) -> Result<Value, String> {
+    let clean_id = file_id.trim();
+    if clean_id.is_empty() {
+        return Err("Missing 'fileId'".into());
+    }
+    let clean_dest = dest_path.trim();
+    if clean_dest.is_empty() {
+        return Err("Missing 'destPath'".into());
+    }
+
+    let token = ensure_valid_access_token(proxy_cfg).await?;
+    let target_path = PathBuf::from(clean_dest);
+    pull_single_with_token(
+        &token,
+        clean_id,
+        &target_path,
+        extract_zip,
+        delete_after_pull,
+        proxy_cfg,
+    )
+    .await
+}
+
+pub async fn pull_private_drive_batch(
+    items: Vec<BatchDrivePullItem>,
+    dest_dir: Option<&str>,
+    extract_zip: bool,
+    delete_after_pull: bool,
+    proxy_cfg: &ProxySettings,
+) -> Result<Value, String> {
+    if items.is_empty() {
+        return Err("Batch 'fileIds' / 'items' array cannot be empty".into());
+    }
+    let token = std::sync::Arc::new(ensure_valid_access_token(proxy_cfg).await?);
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let base_dir_opt = dest_dir
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let mut tasks = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let token_c = std::sync::Arc::clone(&token);
+        let sem_c = std::sync::Arc::clone(&semaphore);
+        let proxy_c = proxy_cfg.clone();
+        let base_c = base_dir_opt.clone();
+
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await;
+            let clean_id = item.file_id.trim().to_string();
+            if clean_id.is_empty() {
+                return (idx, json!({ "ok": false, "error": "Empty fileId in batch item" }));
+            }
+
+            let resolved_target = if let Some(dp) = item
+                .dest_path
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(dp)
+            } else if let Some(dir) = base_c {
+                if extract_zip {
+                    dir
+                } else {
+                    let fname = match item
+                        .filename
+                        .as_deref()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(explicit) => explicit.to_string(),
+                        None => fetch_drive_file_name(&token_c, &clean_id, &proxy_c)
+                            .await
+                            .unwrap_or_else(|| format!("{}.bin", clean_id)),
+                    };
+                    dir.join(fname)
+                }
+            } else {
+                return (
+                    idx,
+                    json!({
+                        "ok": false,
+                        "fileId": clean_id,
+                        "error": "Missing 'destDir' (or per-item 'destPath') for batch pull"
+                    }),
+                );
+            };
+
+            match pull_single_with_token(
+                &token_c,
+                &clean_id,
+                &resolved_target,
+                extract_zip,
+                delete_after_pull,
+                &proxy_c,
+            )
+            .await
+            {
+                Ok(val) => (idx, val),
+                Err(err) => (
+                    idx,
+                    json!({
+                        "ok": false,
+                        "fileId": clean_id,
+                        "destPath": resolved_target.to_string_lossy(),
+                        "error": err,
+                    }),
+                ),
+            }
+        }));
+    }
+
+    let mut indexed_results = Vec::with_capacity(tasks.len());
+    for handle in tasks {
+        match handle.await {
+            Ok(pair) => indexed_results.push(pair),
+            Err(join_err) => indexed_results.push((
+                usize::MAX,
+                json!({ "ok": false, "error": join_err.to_string() }),
+            )),
+        }
+    }
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+
+    let results: Vec<Value> = indexed_results.into_iter().map(|(_, v)| v).collect();
+    let succeeded = results
+        .iter()
+        .filter(|v| v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+        .count();
+    let failed = results.len() - succeeded;
+
+    Ok(json!({
+        "ok": failed == 0,
+        "count": results.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
     }))
 }

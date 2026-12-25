@@ -28,10 +28,12 @@ The official Windows Gemini Desktop App executes local commands inside a restric
 
 - **In-Process Rust Native Built-ins (`<1ms` latency)**:
   - `core-git`: Language-agnostic Git (`status`, `diff`, `log`, `branch`, `stash`, `fetch`, `pull`, `commit`, `push`, `clone` — works for Frontend, Rust, Python, Godot, Unity; `--force` blocked).
-  - `core-devserver`: Stateful DevServer & Task Runner bound to **Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** — zero orphaned `esbuild`/`node` processes locking ports on stop or exit.
-  - `core-net`: **Direct-first (`2.5s` probe + 10-min per-host cache) with automatic `SOCKS5h -> HTTP` local proxy fallback** — includes `pull_drive_file` (private Google Drive staging pull + optional `.zip` extraction + automatic Drive cleanup with zero public link sharing), single/batch `download_assets`, `http_fetch`, and binary header image dimension prober (`PNG`/`JPEG`/`GIF`/`WebP`).
-- **One-Click Existing MCP Config Import**:
-  - Instantly scan and import configured MCP servers from **Antigravity (`~/.gemini/config/mcp_config.json`)**, **Cursor (`~/.cursor/mcp.json`)**, **Claude Desktop**, and legacy `mcp-hub`.
+  - `core-devserver`: Stateful DevServer & Task Runner bound to **Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** — zero orphaned `esbuild`/`node` processes locking ports on stop or exit, with 1-click clickable `localhost:<port>` pills in the dashboard.
+  - `core-net`: **Direct-first (`2.5s` probe + 10-min per-host cache) with automatic `SOCKS5h -> HTTP` local proxy fallback** — includes single & concurrent batch `pull_drive_file` (`fileId` / `fileIds` / `items` private Google Drive staging pull + optional `.zip` extraction + automatic Drive cleanup with zero public link sharing), single/batch `download_assets`, `http_fetch`, and binary header image dimension prober (`PNG`/`JPEG`/`GIF`/`WebP`).
+- **One-Click Existing MCP Config Import & JSON Snippet Paste**:
+  - Instantly scan and import configured MCP servers from **Antigravity (`~/.gemini/config/mcp_config.json`)**, **Cursor (`~/.cursor/mcp.json`)**, **Claude Desktop**, and legacy `mcp-hub`, or 1-click paste any `mcpServers` JSON snippet to autofill or batch-import.
+- **Resilient Tray Lifecycle**:
+  - Win32 Named Mutex single-instance guard (wakes existing tray window on duplicate launch), optional Windows login silent autostart (`--minimized`), zero-polling idle tray with Rust event-driven UI push, transparent `stdio` MCP crash/sleep-wake auto-reconnect, and automatic 7-day TTL cleanup for temporary artifact files.
 - **Per-Server Local Proxy & Toolchain Auto-Discovery**:
   - Toggle `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` injection per external MCP server and auto-bind host `fnm`, `nvm`, `pnpm`, `uvx`, `git`, and `cargo` paths (with Windows `PATHEXT` `.cmd`/`.exe` resolution).
 - **Proxy-Aware GitHub Releases Self-Updater**:

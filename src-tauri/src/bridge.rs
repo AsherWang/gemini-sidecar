@@ -191,6 +191,12 @@ pub fn write_heartbeats() {
 pub fn start_ipc_background_loop(hub: Arc<SidecarHub>) {
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
+    // Startup 7-day TTL cleanup for temporary artifacts (delayed 5s so cold launch stays instant)
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let _ = cleanup_expired_artifacts(7);
+    });
+
     // Heartbeat & stale response janitor every 3s
     tokio::spawn(async move {
         let mut tick = 0u64;
@@ -199,6 +205,9 @@ pub fn start_ipc_background_loop(hub: Arc<SidecarHub>) {
             tick += 1;
             if tick % 20 == 0 {
                 cleanup_stale_responses();
+            }
+            if tick % 14_400 == 0 {
+                let _ = cleanup_expired_artifacts(7);
             }
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
@@ -395,6 +404,10 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
             let _ = fs::rename(&tmp_resp, &final_resp);
         }
     }
+
+    if matches!(action, "call" | "restart" | "reload" | "brief") {
+        hub.emit_state_changed();
+    }
 }
 
 /// Unwraps MCP `content[]` blocks (or raw JSON value), decoding `image` Base64 blocks to disk
@@ -535,6 +548,92 @@ fn cleanup_stale_responses() {
     }
 }
 
+pub fn cleanup_expired_artifacts_in_dirs(
+    artifact_dirs: &[PathBuf],
+    ttl: std::time::Duration,
+) -> usize {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(ttl)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut removed = 0usize;
+
+    for dir in artifact_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Ok(mtime) = meta.modified() {
+                if mtime < cutoff && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Purges temporary `playground-artifacts`, `sidecar-artifacts`, and orphaned `staging_*.zip`
+/// files older than `ttl_days` across AppData and `~/.gemini` task workspaces.
+pub fn cleanup_expired_artifacts(ttl_days: u64) -> usize {
+    let ttl = std::time::Duration::from_secs(ttl_days.max(1) * 86_400);
+    let app_dir = crate::config::app_data_dir();
+    let mut dirs: Vec<PathBuf> = vec![app_dir.join("playground-artifacts")];
+
+    for t in discover_sandbox_users() {
+        let sidecar_art = PathBuf::from(&t.sandbox_home).join("sidecar").join("artifacts");
+        dirs.push(sidecar_art.join("sidecar-artifacts"));
+        dirs.push(sidecar_art);
+    }
+
+    let tasks_root = real_user_home().join(".gemini").join("tasks");
+    if let Ok(user_entries) = fs::read_dir(&tasks_root) {
+        for u in user_entries.flatten() {
+            if !u.path().is_dir() {
+                continue;
+            }
+            if let Ok(conv_entries) = fs::read_dir(u.path()) {
+                for c in conv_entries.flatten() {
+                    let art = c.path().join("sidecar-artifacts");
+                    if art.is_dir() {
+                        dirs.push(art);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut removed = cleanup_expired_artifacts_in_dirs(&dirs, ttl);
+
+    // Also purge any leftover staging_*.zip older than 24h in AppData
+    let zip_cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(86_400))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if let Ok(entries) = fs::read_dir(&app_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with("staging_") && s.ends_with(".zip") {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        if mtime < zip_cutoff && fs::remove_file(entry.path()).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    removed
+}
+
 /// Generates a one-time, zero-maintenance Skill bootstrap prompt that the user can paste into Gemini App.
 /// Because the skill delegates discovery to `gsc.ps1 brief` and `gsc.ps1 schema`, adding or removing
 /// MCP servers in Gemini Sidecar GUI never requires editing `SKILL.md` again.
@@ -565,7 +664,39 @@ Use Gemini Sidecar whenever calling local MCP tools, running host Git/Cargo/Node
    ```
    For large payloads, write JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
 4. **Multimodal & Large Outputs**: Images (`image/*`) and large text outputs (`>32 KB`) are automatically saved to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\` and their exact file paths are printed so you can inspect them directly.
-5. **Cloud-to-Local Binary & Image Asset Transfer (`core-net / pull_drive_file`)**: When delivering Cloud-generated images (`image_gen`) or binary files (`.zip`, `.xlsx`, `.pptx`, `.pdf`) to local Windows folders, upload privately to Google Drive (`_gemini_staging` folder — NEVER open public sharing via `drive-share`!), then pull directly to local disk via `& "$env:HOME\sidecar\gsc.ps1" call core-net pull_drive_file '{"fileId":"<id>","destPath":"D:/...","extractZip":false,"deleteAfterPull":true}'` (for multiple images, zip them first and pass `extractZip: true`; Sidecar probes Direct connection first with automatic proxy fallback and deletes the temporary Drive file after verification).
+5. **Cloud-to-Local Binary & Image Asset Transfer (`core-net / pull_drive_file`)**: When delivering Cloud-generated images (`image_gen`) or binary files (`.zip`, `.xlsx`, `.pptx`, `.pdf`) to local Windows folders, upload privately to Google Drive (`_gemini_staging` folder — NEVER open public sharing via `drive-share`!), then pull directly to local disk via `& "$env:HOME\sidecar\gsc.ps1" call core-net pull_drive_file '{"fileId":"<id>","destPath":"D:/...","extractZip":false,"deleteAfterPull":true}'` (or pass batch `"fileIds":["<id1>","<id2>"],"destDir":"D:/..."` for concurrent multi-file pulls; Sidecar probes Direct connection first with automatic proxy fallback and deletes temporary Drive files after verification).
 6. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active; ask follow-ups in plain text. Avoid synthetic unvisited `://` URLs inside `client:*` arguments (use `proxyPort` numbers instead).
 ```"#.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cleanup_expired_artifacts_in_dirs() {
+        let dir = std::env::temp_dir().join(format!("gsc_ttl_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sample = dir.join("mcp_output_old.txt");
+        fs::write(&sample, b"hello").unwrap();
+
+        // With 7-day TTL, a brand-new file must NOT be deleted
+        let kept = cleanup_expired_artifacts_in_dirs(
+            std::slice::from_ref(&dir),
+            std::time::Duration::from_secs(7 * 86_400),
+        );
+        assert_eq!(kept, 0);
+        assert!(sample.exists());
+
+        // With 0-sec TTL after brief sleep, the file must be purged
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let purged = cleanup_expired_artifacts_in_dirs(
+            std::slice::from_ref(&dir),
+            std::time::Duration::from_millis(1),
+        );
+        assert_eq!(purged, 1);
+        assert!(!sample.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

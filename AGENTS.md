@@ -50,24 +50,21 @@ node scripts/generate-icons.mjs
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.1）
+## 4. 当前进度（截至 v0.1.2）
 
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
 - [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
 - [x] Material You 明暗双主题重构、低文字密度减法改版（移除左下角冗余代理胶囊，新增底部 `如何开始` 引导页签）、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
-- [x] 接入直连优先 + 本地代理回退的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0` 与 `v0.1.1`）。
-- [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + ZIP 自动解压 + 落盘后自动清理云盘临时文件，已实机跑通验证；配套带控制台直达跳转的 `?` 帮助说明弹窗）。
-- [x] `README.md` 已补充醒目的 AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
+- [x] 接入直连优先 + 本地代理回退的 `tauri-plugin-updater` 端内自动更新、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0`、`v0.1.1`、`v0.1.2`）。
+- [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + 单文件/并发批量 `fileIds`/`items` + ZIP 自动解压 + 落盘后自动清理云盘临时文件；配套带控制台直达跳转的 `?` 帮助说明弹窗）。
+- [x] `README.md` 已补充醒目的居中互补镂空 Logo、AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
+- [x] `v0.1.2` 体验与健壮性全量打磨：Win32 命名互斥量单实例守护（二次启动自动唤醒托盘主窗）、Windows 注册表 `HKCU\...\Run` 开机静默自启（`--minimized`）、`stdio`/`HTTP` MCP 断连透明重连自愈、托盘隐藏零轮询 + Rust 事件推送刷新、7 天 TTL 临时落盘产物自动清理、`添加服务` 一键粘贴 `mcpServers` JSON 解析回填/批量导入、`驻留进程` `localhost:<port>` 胶囊一键浏览器打开、紧凑默认窗口尺寸（`960x640`，最小 `820x540`）。
 
 ## 5. 下一步待办（按优先级排序）
 
-1. **正式版安装验证与开机自启（高优）**：
-   - 验证 `v0.1.0` GitHub Release 产出的 NSIS `-setup.exe` 安装运行及后续 `v0.1.1` 端内代理静默升级全流程。
-   - 在「偏好设置」单行补充 **开机自动启动并静默驻留托盘** 开关（接入 `tauri-plugin-autostart` 或 Windows `HKCU\...\Run` 注册表项，配合 `--minimized` 启动参数）。
-2. **安全与权限护栏阶段（中期，MVP 阶段曾明确延后）**：
+1. **安全与权限护栏阶段（高优，MVP 阶段明确延后项）**：
    - 增加可配置的工作区目录白名单（限制 `core-git` / `core-devserver` 可操作的根目录范围）。
    - 为 `gsc.ps1` 与宿主机 IPC 增加本地会话随机 Token 校验，并支持为高危命令（如生产环境发版脚本或破坏性操作）配置可选原生托盘弹窗确认。
-3. **日常运维打磨（低优）**：
-   - `sidecar-artifacts/` 落盘临时文件与日志的定期自动清理（按体积或天数 TTL）。
-   - 当有活跃驻留进程或正在执行 MCP 调用时，支持系统托盘 Tooltip 动态显示运行摘要。
+2. **托盘态可观测性打磨（低优）**：
+   - 当有活跃驻留进程或正在执行耗时 MCP 调用时，支持系统托盘 Tooltip 动态显示当前活跃进程数与最近调用摘要。

@@ -106,3 +106,116 @@ pub fn kill_process_tree(pid: u32) {
         let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
     }
 }
+
+/// Win32 Named Mutex + Auto-Reset Event single-instance guard.
+/// If another `gemini-sidecar.exe` is already running in the current user session,
+/// signals the primary instance to wake and focus its main window, then returns `None`.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    mutex_handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    event_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+unsafe impl Send for SingleInstanceGuard {}
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl SingleInstanceGuard {
+    pub fn try_acquire() -> Option<Self> {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS,
+            };
+            use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+
+            let event_name: Vec<u16> = "Local\\GeminiSidecar_Focus_Event\0"
+                .encode_utf16()
+                .collect();
+            let mutex_name: Vec<u16> = "Local\\GeminiSidecar_SingleInstance_Mutex\0"
+                .encode_utf16()
+                .collect();
+
+            let event_handle = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+            let mutex_handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+            let last_err = GetLastError();
+
+            if mutex_handle.is_null() {
+                if !event_handle.is_null() {
+                    CloseHandle(event_handle);
+                }
+                return Some(Self {
+                    mutex_handle: std::ptr::null_mut(),
+                    event_handle: std::ptr::null_mut(),
+                });
+            }
+
+            if last_err == ERROR_ALREADY_EXISTS {
+                if !event_handle.is_null() {
+                    SetEvent(event_handle);
+                    CloseHandle(event_handle);
+                }
+                CloseHandle(mutex_handle);
+                return None;
+            }
+
+            Some(Self {
+                mutex_handle,
+                event_handle,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            Some(Self {})
+        }
+    }
+
+    pub fn spawn_focus_listener<F>(&self, on_focus_signal: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        #[cfg(windows)]
+        {
+            if self.event_handle.is_null() {
+                return;
+            }
+            let raw_event = self.event_handle as isize;
+            std::thread::spawn(move || unsafe {
+                use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+                let ev = raw_event as HANDLE;
+                loop {
+                    let res = WaitForSingleObject(ev, INFINITE);
+                    if res == WAIT_OBJECT_0 {
+                        on_focus_signal();
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on_focus_signal;
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if !self.event_handle.is_null() {
+                CloseHandle(self.event_handle);
+                self.event_handle = std::ptr::null_mut();
+            }
+            if !self.mutex_handle.is_null() {
+                CloseHandle(self.mutex_handle);
+                self.mutex_handle = std::ptr::null_mut();
+            }
+        }
+    }
+}

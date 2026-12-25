@@ -52,15 +52,88 @@ fn write_json_atomic_with_backup<T: serde::Serialize>(path: &Path, value: &T) ->
     Ok(())
 }
 
+const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_REG_VALUE: &str = "GeminiSidecar";
+
+pub fn is_autostart_registered() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        return std::process::Command::new("reg.exe")
+            .args(["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_REG_VALUE])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn sync_autostart_registry(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let command_value = format!("\"{}\" --minimized", exe.to_string_lossy());
+            let out = std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    AUTOSTART_REG_KEY,
+                    "/v",
+                    AUTOSTART_REG_VALUE,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &command_value,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("写入开机自启注册表失败: {}", e))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "设置开机自启失败: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        } else if is_autostart_registered() {
+            let out = std::process::Command::new("reg.exe")
+                .args(["delete", AUTOSTART_REG_KEY, "/v", AUTOSTART_REG_VALUE, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("移除开机自启注册表失败: {}", e))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "取消开机自启失败: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+    Ok(())
+}
+
 pub fn load_settings() -> SidecarSettings {
     let path = app_data_dir().join("settings.json");
     if let Ok(raw) = fs::read_to_string(&path) {
         let trimmed = raw.trim_start_matches('\u{feff}');
-        if let Ok(parsed) = serde_json::from_str::<SidecarSettings>(trimmed) {
+        if let Ok(mut parsed) = serde_json::from_str::<SidecarSettings>(trimmed) {
+            parsed.launch_at_login = is_autostart_registered();
             return parsed;
         }
     }
-    let defaults = SidecarSettings::default();
+    let mut defaults = SidecarSettings::default();
+    defaults.launch_at_login = is_autostart_registered();
     let _ = save_settings(&defaults);
     defaults
 }

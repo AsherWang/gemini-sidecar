@@ -112,7 +112,7 @@ export const sidecarApi = {
   async checkAppUpdate(): Promise<AppUpdateStatus> {
     if (!isTauri()) {
       return {
-        currentVersion: "0.1.1",
+        currentVersion: "0.1.2",
         hasUpdate: false,
         latestVersion: null,
         notes: null,
@@ -156,12 +156,17 @@ export const sidecarApi = {
   ): Promise<void> {
     return invoke<void>("open_gcloud_console", { page });
   },
+
+  async openExternalUrl(url: string): Promise<void> {
+    return invoke<void>("open_external_url", { url });
+  },
 };
 
 function createBrowserPreviewMock(): DashboardSnapshot {
   return {
     dataDir: "C:\\Users\\user\\AppData\\Local\\GeminiSidecar",
     settings: {
+      launchAtLogin: false,
       minimizeToTray: true,
       autoInjectBridge: true,
       spillThresholdChars: 32000,

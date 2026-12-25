@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { sidecarApi } from "./api";
 import type {
   AppUpdateStatus,
@@ -56,6 +57,8 @@ const importOverwrite = ref(false);
 // Add / Edit server modal
 const showServerModal = ref(false);
 const isEditingExisting = ref(false);
+const showJsonPasteBox = ref(false);
+const mcpJsonSnippet = ref("");
 const editingServer = reactive({
   name: "",
   transport: "stdio" as "stdio" | "streamable-http",
@@ -91,7 +94,9 @@ const gdriveJsonInput = ref("");
 const gdriveClientSecretInput = ref("");
 const gdriveAuthorizing = ref(false);
 
+const isWindowVisible = ref(true);
 let pollTimer: number | null = null;
+let pushRefreshTimer: number | null = null;
 const unlistenFns: UnlistenFn[] = [];
 
 function showToast(msg: string) {
@@ -125,29 +130,87 @@ async function refreshSnapshot(syncSettings = false) {
   }
 }
 
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  if (!isWindowVisible.value || document.hidden) return;
+  pollTimer = window.setInterval(() => {
+    if (isWindowVisible.value && !document.hidden) {
+      refreshSnapshot(false);
+    }
+  }, 4000);
+}
+
+function schedulePushRefresh() {
+  if (!isWindowVisible.value || document.hidden) return;
+  if (pushRefreshTimer !== null) return;
+  pushRefreshTimer = window.setTimeout(() => {
+    pushRefreshTimer = null;
+    if (isWindowVisible.value && !document.hidden) {
+      refreshSnapshot(false);
+    }
+  }, 220);
+}
+
+function handleDomVisibilityChange() {
+  if (document.hidden) {
+    stopPolling();
+  } else if (isWindowVisible.value) {
+    refreshSnapshot(false);
+    startPolling();
+  }
+}
+
 onMounted(async () => {
   applyTheme(themeMode.value);
-  await refreshSnapshot(true);
-  pollTimer = window.setInterval(() => {
-    refreshSnapshot(false);
-  }, 2500);
+  document.addEventListener("visibilitychange", handleDomVisibilityChange);
 
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      isWindowVisible.value = await getCurrentWindow().isVisible();
+    } catch {
+      isWindowVisible.value = true;
+    }
     unlistenFns.push(
       await listen<number>("sidecar-update-progress", (ev) => {
         updateProgress.value = ev.payload;
       }),
       await listen("sidecar-tray-check-update", () => {
+        isWindowVisible.value = true;
         activeTab.value = "bridge";
+        startPolling();
         handleCheckUpdate(false);
+      }),
+      await listen<boolean>("sidecar-window-visibility", (ev) => {
+        isWindowVisible.value = Boolean(ev.payload);
+        if (isWindowVisible.value) {
+          refreshSnapshot(false);
+          startPolling();
+        } else {
+          stopPolling();
+        }
+      }),
+      await listen("sidecar-state-changed", () => {
+        schedulePushRefresh();
       })
     );
-    window.setTimeout(() => handleCheckUpdate(true), 3000);
+    window.setTimeout(() => handleCheckUpdate(true), 3500);
   }
+
+  await refreshSnapshot(true);
+  startPolling();
 });
 
 onUnmounted(() => {
-  if (pollTimer !== null) window.clearInterval(pollTimer);
+  document.removeEventListener("visibilitychange", handleDomVisibilityChange);
+  stopPolling();
+  if (pushRefreshTimer !== null) window.clearTimeout(pushRefreshTimer);
   for (const fn of unlistenFns) fn();
 });
 
@@ -249,23 +312,35 @@ async function handleDeleteServer(name: string) {
   }
 }
 
+function formatArgsForInput(args: string[]): string {
+  return args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ");
+}
+
+function fillFormFromSpec(sp: McpServerSpec) {
+  if (!isEditingExisting.value && sp.name) {
+    editingServer.name = sp.name;
+  }
+  editingServer.transport = sp.transport === "streamable-http" ? "streamable-http" : "stdio";
+  editingServer.command = sp.command || "";
+  editingServer.argsText = formatArgsForInput(sp.args);
+  editingServer.cwd = sp.cwd || "";
+  editingServer.envText = Object.entries(sp.env)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+  editingServer.url = sp.url || "";
+  editingServer.headersText = Object.entries(sp.headers)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
 function openAddServerModal(existing?: ServerRuntimeStatus) {
+  showJsonPasteBox.value = false;
+  mcpJsonSnippet.value = "";
   if (existing && existing.spec) {
     isEditingExisting.value = true;
-    const sp = existing.spec;
-    editingServer.name = sp.name;
-    editingServer.transport = sp.transport === "streamable-http" ? "streamable-http" : "stdio";
-    editingServer.command = sp.command || "";
-    editingServer.argsText = sp.args.join(" ");
-    editingServer.cwd = sp.cwd || "";
-    editingServer.envText = Object.entries(sp.env)
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n");
-    editingServer.url = sp.url || "";
-    editingServer.headersText = Object.entries(sp.headers)
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n");
-    editingServer.useProxy = sp.useProxy;
+    editingServer.name = existing.spec.name;
+    editingServer.useProxy = existing.spec.useProxy;
+    fillFormFromSpec(existing.spec);
   } else {
     isEditingExisting.value = false;
     editingServer.name = "";
@@ -279,6 +354,160 @@ function openAddServerModal(existing?: ServerRuntimeStatus) {
     editingServer.useProxy = false;
   }
   showServerModal.value = true;
+}
+
+function parsePastedMcpServers(rawText: string): McpServerSpec[] {
+  let trimmed = rawText.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) throw new Error("请先粘贴 MCP JSON 配置");
+  if (!trimmed.startsWith("{")) {
+    trimmed = `{${trimmed.replace(/,\s*$/, "")}}`;
+  }
+  const cleaned = trimmed.replace(/,\s*([}\]])/g, "$1");
+  const root = JSON.parse(cleaned) as Record<string, unknown>;
+  if (!root || typeof root !== "object" || Array.isArray(root)) {
+    throw new Error("无效的 MCP JSON 对象");
+  }
+
+  const toRecord = (val: unknown): Record<string, string> => {
+    if (!val || typeof val !== "object" || Array.isArray(val)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) out[k] = String(v);
+    }
+    return out;
+  };
+
+  const buildSpec = (entryName: string, obj: Record<string, unknown>): McpServerSpec | null => {
+    const rawUrl =
+      typeof obj.url === "string"
+        ? obj.url.trim()
+        : typeof obj.serverUrl === "string"
+        ? obj.serverUrl.trim()
+        : "";
+    const rawCmd = typeof obj.command === "string" ? obj.command.trim() : "";
+    const args = Array.isArray(obj.args) ? obj.args.map((x) => String(x)) : [];
+    const cwd = typeof obj.cwd === "string" && obj.cwd.trim() ? obj.cwd.trim() : null;
+    const disabled = Boolean(obj.disabled);
+
+    let inferredName = entryName.trim();
+    if (!inferredName) {
+      const pkgArg = args.find((a) => !a.startsWith("-") && a.length > 1);
+      inferredName = pkgArg
+        ? pkgArg.split("/").pop()!.replace(/^server-/, "") || "mcp-server"
+        : "mcp-server";
+    }
+
+    if (rawUrl) {
+      return {
+        name: inferredName,
+        transport: "streamable-http",
+        enabled: !disabled,
+        command: null,
+        args: [],
+        cwd: null,
+        env: {},
+        url: rawUrl,
+        headers: toRecord(obj.headers),
+        useProxy: editingServer.useProxy,
+        sourceTag: "json-paste",
+      };
+    }
+    if (rawCmd) {
+      return {
+        name: inferredName,
+        transport: "stdio",
+        enabled: !disabled,
+        command: rawCmd,
+        args,
+        cwd,
+        env: toRecord(obj.env),
+        url: null,
+        headers: {},
+        useProxy: editingServer.useProxy,
+        sourceTag: "json-paste",
+      };
+    }
+    return null;
+  };
+
+  const container =
+    (root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
+      ? (root.mcpServers as Record<string, unknown>)
+      : null) ||
+    (root.servers && typeof root.servers === "object" && !Array.isArray(root.servers)
+      ? (root.servers as Record<string, unknown>)
+      : null);
+
+  const specs: McpServerSpec[] = [];
+  if (container) {
+    for (const [name, val] of Object.entries(container)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const sp = buildSpec(name, val as Record<string, unknown>);
+        if (sp) specs.push(sp);
+      }
+    }
+  } else if (
+    typeof root.command === "string" ||
+    typeof root.url === "string" ||
+    typeof root.serverUrl === "string"
+  ) {
+    const explicitName = typeof root.name === "string" ? root.name : editingServer.name;
+    const sp = buildSpec(explicitName, root);
+    if (sp) specs.push(sp);
+  } else {
+    for (const [name, val] of Object.entries(root)) {
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const sp = buildSpec(name, val as Record<string, unknown>);
+        if (sp) specs.push(sp);
+      }
+    }
+  }
+
+  if (specs.length === 0) {
+    throw new Error("未识别到包含 command 或 url 的 MCP 配置");
+  }
+  return specs;
+}
+
+async function handleApplyJsonSnippet(rawOverride?: string) {
+  try {
+    const specs = parsePastedMcpServers(rawOverride ?? mcpJsonSnippet.value);
+    if (specs.length > 1 && !isEditingExisting.value) {
+      const list = await sidecarApi.importExternalServers(specs, true);
+      if (snapshot.value) snapshot.value.servers = list;
+      showServerModal.value = false;
+      showToast(`已批量导入 ${specs.length} 项服务`);
+      return;
+    }
+    fillFormFromSpec(specs[0]);
+    showJsonPasteBox.value = false;
+    mcpJsonSnippet.value = "";
+    showToast(`已自动填入 ${editingServer.name}`);
+  } catch (e) {
+    showToast(e instanceof Error ? e.message : `JSON 解析失败: ${String(e)}`);
+  }
+}
+
+async function handleQuickClipboardPaste() {
+  if (showJsonPasteBox.value) {
+    showJsonPasteBox.value = false;
+    return;
+  }
+  try {
+    const clip = await navigator.clipboard.readText();
+    if (clip && (clip.includes("command") || clip.includes("url") || clip.includes("serverUrl"))) {
+      const specs = parsePastedMcpServers(clip);
+      if (specs.length === 1 || isEditingExisting.value) {
+        fillFormFromSpec(specs[0]);
+        showToast(`已从剪贴板填入 ${editingServer.name}`);
+        return;
+      }
+      mcpJsonSnippet.value = clip.trim();
+    }
+  } catch {
+    // Fallback to manual textarea paste if clipboard permission is unavailable
+  }
+  showJsonPasteBox.value = true;
 }
 
 function parseKeyValueLines(raw: string): Record<string, string> {
@@ -463,6 +692,14 @@ async function inspectDevLogs(ds: DevServerInfo) {
   }
   activeLogServerId.value = ds.id;
   devLogLines.value = await sidecarApi.getDevServerLogs(ds.id, devOnlyErrors.value);
+}
+
+async function handleOpenDevUrl(url: string) {
+  try {
+    await sidecarApi.openExternalUrl(url);
+  } catch (e) {
+    showToast(`打开失败: ${String(e)}`);
+  }
 }
 
 async function handleClearLogs() {
@@ -1027,9 +1264,16 @@ function formatTime(iso: string): string {
                       <span class="status-dot dot-connected"></span>
                       <span class="card-title">{{ ds.id }}</span>
                       <span class="meta-tag mono">{{ ds.commandLabel }}</span>
-                      <span v-if="ds.detectedUrl" class="chip chip-pill chip-connected mono">
-                        {{ ds.detectedUrl }}
-                      </span>
+                      <button
+                        v-if="ds.detectedUrl"
+                        type="button"
+                        class="chip chip-pill chip-connected chip-link mono"
+                        title="在默认浏览器中打开"
+                        @click="handleOpenDevUrl(ds.detectedUrl)"
+                      >
+                        <span>{{ ds.detectedUrl }}</span>
+                        <span aria-hidden="true">↗</span>
+                      </button>
                       <span v-if="ds.errorCount > 0" class="chip chip-pill chip-error">
                         {{ ds.errorCount }} err
                       </span>
@@ -1299,9 +1543,18 @@ function formatTime(iso: string): string {
                 <input
                   type="checkbox"
                   class="m3-check"
+                  v-model="settingsDraft.launchAtLogin"
+                />
+                <span>开机静默自启</span>
+              </label>
+
+              <label class="check-label">
+                <input
+                  type="checkbox"
+                  class="m3-check"
                   v-model="settingsDraft.minimizeToTray"
                 />
-                <span>关闭窗口时驻留托盘</span>
+                <span>关闭驻留托盘</span>
               </label>
 
               <label class="check-label">
@@ -1310,7 +1563,7 @@ function formatTime(iso: string): string {
                   class="m3-check"
                   v-model="settingsDraft.autoInjectBridge"
                 />
-                <span>启动时自动注入桥接</span>
+                <span>启动注入桥接</span>
               </label>
 
               <div class="inline-field">
@@ -1374,7 +1627,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.1" }}
+                  v{{ updateStatus?.currentVersion || "0.1.2" }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"
@@ -1555,10 +1808,38 @@ function formatTime(iso: string): string {
       <div class="m3-dialog">
         <div class="dialog-header">
           <h2>{{ isEditingExisting ? "编辑服务" : "添加服务" }}</h2>
-          <button class="btn-icon sm" @click="showServerModal = false">✕</button>
+          <div class="bar-actions">
+            <button
+              type="button"
+              class="btn-tonal btn-xs"
+              title="一键读取剪贴板或粘贴 mcpServers JSON 配置"
+              @click="handleQuickClipboardPaste"
+            >
+              <span>{{ showJsonPasteBox ? "收起 JSON" : "粘贴 JSON" }}</span>
+            </button>
+            <button class="btn-icon sm" @click="showServerModal = false">✕</button>
+          </div>
         </div>
 
         <div class="dialog-body">
+          <div v-if="showJsonPasteBox" class="json-paste-panel">
+            <textarea
+              v-model="mcpJsonSnippet"
+              rows="4"
+              class="mono"
+              placeholder='粘贴 { "mcpServers": { "name": { "command": "npx", "args": [...] } } }'
+            ></textarea>
+            <div class="json-paste-actions">
+              <span class="meta-tag">支持单条回填或多条批量导入</span>
+              <button
+                type="button"
+                class="btn-tonal btn-xs"
+                @click="handleApplyJsonSnippet()"
+              >
+                解析填入
+              </button>
+            </div>
+          </div>
           <div class="form-grid-2">
             <div>
               <label class="m3-label">名称</label>
@@ -1868,8 +2149,8 @@ function formatTime(iso: string): string {
 
 /* Slim Navigation Drawer */
 .m3-drawer {
-  width: 216px;
-  padding: 14px 10px;
+  width: 196px;
+  padding: 12px 9px;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -1995,7 +2276,7 @@ function formatTime(iso: string): string {
 .workspace-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 24px 30px 32px;
+  padding: 20px 24px 26px;
 }
 
 .pane {
@@ -2452,7 +2733,7 @@ function formatTime(iso: string): string {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 20px;
+  gap: 14px;
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--border-card);
@@ -2561,7 +2842,7 @@ function formatTime(iso: string): string {
 }
 
 .dialog-wide {
-  width: 820px;
+  width: 740px;
 }
 
 .dialog-header {
@@ -2608,9 +2889,9 @@ function formatTime(iso: string): string {
 
 .pg-split {
   display: grid;
-  grid-template-columns: 220px 1fr;
+  grid-template-columns: 200px 1fr;
   gap: 14px;
-  min-height: 360px;
+  min-height: 320px;
 }
 
 .pg-sidebar {
@@ -2833,5 +3114,38 @@ function formatTime(iso: string): string {
   border: 1px solid var(--border-card);
   border-radius: var(--md-shape-lg);
   padding: 12px 14px;
+}
+
+.chip-link {
+  border: none;
+  height: 24px;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+.chip-link:hover:not(:disabled) {
+  background: var(--status-ok-bg);
+  filter: brightness(0.95);
+}
+
+.btn-xs {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.json-paste-panel {
+  background: var(--surface-code);
+  border: 1px solid var(--border-card);
+  border-radius: var(--md-shape-md);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.json-paste-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 8px;
 }
 </style>
