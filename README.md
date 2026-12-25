@@ -1,6 +1,10 @@
-# Gemini Sidecar
-
-A native **Windows System Tray Sidecar** (built with **Tauri v2 + Rust + Vue 3**) for the official Windows Gemini Desktop App — run local `stdio` & `Streamable-HTTP` MCP servers, stateful DevServers, language-agnostic Git, and proxy-routed requests outside the sandbox with **zero network approval popups** and **zero public tunnels**.
+<div align="center">
+  <img src="./src-tauri/icons/icon.png" width="108" height="108" alt="Gemini Sidecar Logo" />
+  <h1>Gemini Sidecar</h1>
+  <p>
+    A native <strong>Windows System Tray Sidecar</strong> (built with <strong>Tauri v2 + Rust + Vue 3</strong>) for the official Windows Gemini Desktop App — run local <code>stdio</code> &amp; <code>Streamable-HTTP</code> MCP servers, stateful DevServers, language-agnostic Git, and proxy-routed requests outside the sandbox with <strong>zero network approval popups</strong> and <strong>zero public tunnels</strong>.
+  </p>
+</div>
 
 > [!WARNING]
 > **AI-Developed & Security Disclaimer / AI 开发与安全免责声明**
