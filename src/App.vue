@@ -44,7 +44,8 @@ function toggleLogDetail(id: string) {
   expandedLogs.value[id] = !expandedLogs.value[id];
 }
 
-// Local proxy editable draft (only proxy text/select fields use scoped manual save; switches save instantly)
+// Local proxy editable draft (collapsed to single row by default; expand via Edit button)
+const proxyExpanded = ref(false);
 const proxyDraftInitialized = ref(false);
 const savingSettingKey = ref<string | null>(null);
 const proxyDraft = reactive({
@@ -784,6 +785,16 @@ async function handleToggleProxyEnabled(enabled: boolean) {
   }
 }
 
+function toggleProxyEditor() {
+  if (proxyExpanded.value) {
+    if (snapshot.value) syncProxyDraft(snapshot.value.settings);
+    proxyExpanded.value = false;
+  } else {
+    if (snapshot.value) syncProxyDraft(snapshot.value.settings);
+    proxyExpanded.value = true;
+  }
+}
+
 async function handleSaveProxyConfig() {
   if (!snapshot.value) return;
   const cleanHost = proxyDraft.host.trim();
@@ -806,6 +817,7 @@ async function handleSaveProxyConfig() {
     const saved = await sidecarApi.updateSettings(next);
     snapshot.value.settings = saved;
     syncProxyDraft(saved);
+    proxyExpanded.value = false;
     showToast("代理配置已保存");
   } catch (e) {
     showToast(`保存失败: ${String(e)}`);
@@ -1655,11 +1667,11 @@ function formatTime(iso: string): string {
             </div>
           </div>
 
-          <!-- Card 4: Local Proxy (Pure Proxy Fields + Scoped Save Button + Auto Collapse) -->
+          <!-- Card 4: Local Proxy (Collapsed Single-Row by Default + Expandable via Edit Button) -->
           <div class="m3-card setting-section">
             <div
               class="card-header"
-              :style="snapshot.settings.proxy.enabled ? 'margin-bottom: 14px' : ''"
+              :style="proxyExpanded ? 'margin-bottom: 14px' : ''"
             >
               <div class="title-cluster">
                 <div class="icon-squircle sm hue-blue">
@@ -1670,20 +1682,25 @@ function formatTime(iso: string): string {
                   </svg>
                 </div>
                 <span class="card-title">本地代理</span>
-                <span class="meta-tag">直连优先 · 更新优先走代理</span>
+                <span class="meta-tag mono">
+                  {{ snapshot.settings.proxy.host }}:{{ snapshot.settings.proxy.port }}
+                </span>
               </div>
 
               <div class="bar-actions">
                 <button
-                  v-if="snapshot.settings.proxy.enabled && isProxyDirty"
+                  v-if="proxyExpanded && isProxyDirty"
                   type="button"
-                  class="btn-filled btn-xs"
+                  class="btn-filled"
                   :disabled="savingSettingKey === 'proxySave'"
                   @click="handleSaveProxyConfig"
                 >
                   <span>{{ savingSettingKey === "proxySave" ? "保存中..." : "保存" }}</span>
                 </button>
-                <label class="m3-switch">
+                <button type="button" @click="toggleProxyEditor">
+                  <span>{{ proxyExpanded ? (isProxyDirty ? "取消" : "收起") : "编辑" }}</span>
+                </button>
+                <label class="m3-switch" style="margin-left: 2px">
                   <input
                     type="checkbox"
                     :checked="snapshot.settings.proxy.enabled"
@@ -1700,7 +1717,7 @@ function formatTime(iso: string): string {
               </div>
             </div>
 
-            <div v-if="snapshot.settings.proxy.enabled" class="proxy-fields">
+            <div v-if="proxyExpanded" class="proxy-fields">
               <div class="form-grid-3">
                 <div>
                   <label class="m3-label">地址</label>
@@ -1791,7 +1808,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.3" }}
+                  v{{ updateStatus?.currentVersion || "0.1.4" }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"

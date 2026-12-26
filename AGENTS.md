@@ -50,17 +50,17 @@ node scripts/generate-icons.mjs
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.3）
+## 4. 当前进度（截至 v0.1.4）
 
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
 - [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
 - [x] Material You 明暗双主题重构、低文字密度减法改版（移除左下角冗余代理胶囊，新增底部 `如何开始` 引导页签）、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
-- [x] 接入 `tauri-plugin-updater` 端内自动更新（开启代理时优先走本地代理检测与下载安装包，不通再回退直连）、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0` ~ `v0.1.3`）。
+- [x] 接入 `tauri-plugin-updater` 端内自动更新（开启代理时优先走本地代理检测与下载安装包，不通再回退直连）、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0` ~ `v0.1.4`）。
 - [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + 单文件/并发批量 `fileIds`/`items` + ZIP 自动解压 + 落盘后自动清理云盘临时文件；配套带控制台直达跳转的 `?` 帮助说明弹窗）。
 - [x] `README.md` 已补充醒目的居中互补镂空 Logo、AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
 - [x] `v0.1.2` 体验与健壮性全量打磨：Win32 命名互斥量单实例守护（二次启动自动唤醒托盘主窗）、Windows 注册表 `HKCU\...\Run` 开机静默自启（`--minimized`）、`stdio`/`HTTP` MCP 断连透明重连自愈、托盘隐藏零轮询 + Rust 事件推送刷新、7 天 TTL 临时落盘产物自动清理、`添加服务` 一键粘贴 `mcpServers` JSON 解析回填/批量导入、`驻留进程` `localhost:<port>` 胶囊一键浏览器打开、紧凑默认窗口尺寸（`960x640`，最小 `820x540`）。
-- [x] `v0.1.3` 偏好设置信息架构重构与代理优先更新：移除顶栏全局「保存」按钮；拆出独立「常规启动」即时 `m3-switch` 开关卡片（`开机静默自启` / `关闭驻留托盘` / `启动自动注入` 拨动即存），隐藏低频 `大文本落盘` 控件；「本地代理」纯粹化（关闭自动折叠，仅在地址/端口/协议/白名单有未保存变更时按需浮现局部「保存」按钮）；客户端更新检测与安装包下载改为开启代理时优先走代理（180s 超时保障大包下载）、失败再回退直连。
+- [x] `v0.1.3` ~ `v0.1.4` 偏好设置信息架构重构与代理优先更新：移除顶栏全局「保存」按钮；拆出独立「常规启动」即时 `m3-switch` 开关卡片（`开机静默自启` / `关闭驻留托盘` / `启动自动注入` 拨动即存），隐藏低频 `大文本落盘` 控件；「本地代理」默认折叠为单行（仅展示 `host:port` 胶囊、右侧「编辑」按钮与即时总开关，移除说明副标签；点击「编辑」才展开表单，修改后按需浮现「保存」并在保存后自动收起）；客户端更新检测与安装包下载改为开启代理时优先走代理（180s 超时保障大包下载）、失败再回退直连。
 
 ## 5. 下一步待办（按优先级排序）
 

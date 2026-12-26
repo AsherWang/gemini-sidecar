@@ -1,7 +1,7 @@
 {
   "name": "gemini-sidecar",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Native Windows tray sidecar for Gemini App — run local MCP servers, stateful dev servers, Git, and proxy-routed requests outside the sandbox with zero approval popups.",
   "type": "module",
   "scripts": {
