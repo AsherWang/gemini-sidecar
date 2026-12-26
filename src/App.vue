@@ -197,12 +197,23 @@ function schedulePushRefresh() {
   }, 220);
 }
 
+const UPDATE_RECHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+let lastUpdateCheckMs = 0;
+
+function maybeSilentCheckUpdate() {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  if (Date.now() - lastUpdateCheckMs >= UPDATE_RECHECK_INTERVAL_MS) {
+    handleCheckUpdate(true);
+  }
+}
+
 function handleDomVisibilityChange() {
   if (document.hidden) {
     stopPolling();
   } else if (isWindowVisible.value) {
     refreshSnapshot(false);
     startPolling();
+    maybeSilentCheckUpdate();
   }
 }
 
@@ -231,6 +242,7 @@ onMounted(async () => {
         if (isWindowVisible.value) {
           refreshSnapshot(false);
           startPolling();
+          maybeSilentCheckUpdate();
         } else {
           stopPolling();
         }
@@ -748,7 +760,7 @@ async function handleClearLogs() {
 }
 
 async function handleToggleGeneralSetting(
-  key: "launchAtLogin" | "minimizeToTray" | "autoInjectBridge",
+  key: "launchAtLogin" | "minimizeToTray",
   enabled: boolean,
   label: string
 ) {
@@ -863,6 +875,7 @@ async function handleCopySkillPrompt() {
 async function handleCheckUpdate(silent = false) {
   if (checkingUpdate.value || installingUpdate.value) return;
   checkingUpdate.value = true;
+  lastUpdateCheckMs = Date.now();
   try {
     const res = await sidecarApi.checkAppUpdate();
     updateStatus.value = res;
@@ -1554,26 +1567,6 @@ function formatTime(iso: string): string {
                   <span class="m3-switch-thumb"></span>
                 </label>
               </div>
-
-              <div class="general-switch-tile">
-                <span class="general-switch-label">启动自动注入</span>
-                <label class="m3-switch">
-                  <input
-                    type="checkbox"
-                    :checked="snapshot.settings.autoInjectBridge"
-                    :disabled="savingSettingKey === 'autoInjectBridge'"
-                    @change="
-                      handleToggleGeneralSetting(
-                        'autoInjectBridge',
-                        ($event.target as HTMLInputElement).checked,
-                        '启动自动注入'
-                      )
-                    "
-                  />
-                  <span class="m3-switch-track"></span>
-                  <span class="m3-switch-thumb"></span>
-                </label>
-              </div>
             </div>
           </div>
 
@@ -1808,7 +1801,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.4" }}
+                  v{{ updateStatus?.currentVersion || "0.1.5" }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"
@@ -2887,8 +2880,8 @@ function formatTime(iso: string): string {
 
 .general-switch-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px;
 }
 
 .general-switch-tile {

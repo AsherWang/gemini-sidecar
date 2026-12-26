@@ -1021,13 +1021,8 @@ pub fn run() {
                 });
                 app.manage(instance_guard);
 
-                // Auto-inject gsc.ps1 into discovered ~/.gemini/users/* sandboxes on startup
-                let auto_inject = tauri::async_runtime::block_on(async {
-                    hub.settings.lock().await.auto_inject_bridge
-                });
-                if auto_inject {
-                    let _ = inject_bridges();
-                }
+                // Always sync latest gsc.ps1 into discovered ~/.gemini/users/* sandboxes on startup
+                let _ = inject_bridges();
 
                 // Start background lock-safe IPC worker loop
                 let hub_bg = Arc::clone(&hub);
