@@ -50,7 +50,7 @@ node scripts/generate-icons.mjs
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.8）
+## 4. 当前进度（截至 v0.1.9）
 
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
@@ -64,6 +64,7 @@ node scripts/generate-icons.mjs
 - [x] `v0.1.6` 定制 Windows NSIS 安装包专属图标（`src-tauri/icons/installer-icon.ico` & `installer-icon.png`，通过 `tauri.conf.json` 的 `bundle.windows.nsis.installerIcon` 接入）：替换为 2.5D 半开牛皮纸箱造型，内部自然嵌入互补镂空四色圆形 App Logo。
 - [x] `v0.1.7` 偏好设置细节优化：「版本更新」状态后补充本地持久化的等宽数字「上次检查 YYYY-MM-DD HH:mm:ss」时间戳（动态读取 `getVersion()`）；「常规启动」卡片改为单列一行一个全宽开关布局。
 - [x] `v0.1.8` `MCP 服务` 列表单行极简化：移除顶部「内置引擎」三张卡片下方的 `core-* · N` 副标题，并移除下方「外部服务」列表每一行的启动命令/地址副标题，全页保持单行垂直居中对齐且避免列表直接裸露长路径与令牌参数。
+- [x] `v0.1.9` 修复 `gsc.ps1`（`src-tauri/src/bridge.rs`）多步 PowerShell 脚本编排下的输出捕获与错误熔断问题：将 `[Console]::Out.WriteLine` 替换为标准管道流 `Write-Output`（修复 `$var = & gsc.ps1 ... | ConvertFrom-Json` 拿不到返回值变成 `$null` 导致后续步骤空参数报错的问题）；非 `-Raw` 模式下 `ok == false` 改为 `throw` 终止异常（第一步失败立即熔断父脚本，防止后续请求连环空跑刷屏）；并新增 `gsc.ps1 logs [server] [limit]` 调用记录查询子命令。
 
 ## 5. 下一步待办（按优先级排序）
 

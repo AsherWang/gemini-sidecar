@@ -105,12 +105,32 @@ while ([DateTime]::UtcNow -lt $deadline) {
         $respText = Read-TextWithRetry $respFile
         Remove-Item -Path $respFile -Force -ErrorAction SilentlyContinue
         $respObj = $respText | ConvertFrom-Json
-        if (-not $Raw -and $null -ne $respObj.displayText) {
-            [Console]::Out.WriteLine([string]$respObj.displayText)
-        } else {
-            [Console]::Out.WriteLine($respText)
+        if ($Raw) {
+            Write-Output $respText
+            if (-not $respObj.ok) {
+                $global:LASTEXITCODE = 1
+                exit 1
+            }
+            $global:LASTEXITCODE = 0
+            exit 0
         }
-        if (-not $respObj.ok) { exit 1 }
+        if (-not $respObj.ok) {
+            $global:LASTEXITCODE = 1
+            $errMsg = if ($null -ne $respObj.displayText -and -not [string]::IsNullOrWhiteSpace([string]$respObj.displayText)) {
+                [string]$respObj.displayText
+            } elseif ($null -ne $respObj.error) {
+                "ERROR: $([string]$respObj.error)"
+            } else {
+                $respText
+            }
+            throw $errMsg
+        }
+        $global:LASTEXITCODE = 0
+        if ($null -ne $respObj.displayText) {
+            Write-Output ([string]$respObj.displayText)
+        } else {
+            Write-Output $respText
+        }
         exit 0
     }
     Start-Sleep -Milliseconds 25
@@ -333,6 +353,30 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
             let text = serde_json::to_string_pretty(&statuses).unwrap_or_default();
             Ok((json!({ "servers": statuses }), text))
         }
+        "logs" => {
+            let limit: usize = tool
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(25)
+                .min(200);
+            let server_filter = server.trim();
+            let filtered: Vec<_> = {
+                let guard = hub.call_logs.lock().await;
+                guard
+                    .iter()
+                    .filter(|entry| {
+                        server_filter.is_empty()
+                            || server_filter == "*"
+                            || entry.server.eq_ignore_ascii_case(server_filter)
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            };
+            let text = serde_json::to_string_pretty(&filtered).unwrap_or_default();
+            Ok((json!({ "logs": filtered }), text))
+        }
         "tools" => match hub.get_server_tools(server).await {
             Ok(tools) => {
                 let compact: Vec<Value> = tools
@@ -372,7 +416,7 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
             }
         }
         other => Err(format!(
-            "Unsupported action '{}'. Supported: brief, status, tools, schema, call, restart, reload",
+            "Unsupported action '{}'. Supported: brief, status, logs, tools, schema, call, restart, reload",
             other
         )),
     };
