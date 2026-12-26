@@ -723,21 +723,46 @@ fn latest_manifest_url() -> Result<url::Url, String> {
     url::Url::parse(&raw).map_err(|e| e.to_string())
 }
 
-fn build_proxy_candidates(proxy_cfg: &ProxySettings) -> Vec<Option<String>> {
-    if !proxy_cfg.enabled {
+fn build_updater_proxy_candidates(proxy_cfg: &ProxySettings) -> Vec<Option<String>> {
+    if !proxy_cfg.enabled || proxy_cfg.host.trim().is_empty() {
         return vec![None];
     }
     let sep = concat!(":", "//");
     let host = proxy_cfg.host.trim();
     let port = proxy_cfg.port;
-    let s5 = format!("socks5h{}{}:{}", sep, host, port);
     let hp = format!("http{}{}:{}", sep, host, port);
-    // Direct-first probe, then fallback to configured local proxy
+    let s5 = format!("socks5h{}{}:{}", sep, host, port);
+    // When local proxy is enabled, try proxy first for fast GitHub Release downloads, then fallback to Direct
     match proxy_cfg.scheme.as_str() {
-        "socks5h" => vec![None, Some(s5)],
-        "http" => vec![None, Some(hp)],
-        _ => vec![None, Some(s5), Some(hp)],
+        "socks5h" => vec![Some(s5), Some(hp), None],
+        "http" => vec![Some(hp), None],
+        _ => vec![Some(hp), Some(s5), None],
     }
+}
+
+fn build_updater_for_candidate(
+    app: &tauri::AppHandle,
+    endpoint: &url::Url,
+    cand: &Option<String>,
+    req_timeout: std::time::Duration,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let mut builder = app
+        .updater_builder()
+        .endpoints(vec![endpoint.clone()])
+        .map_err(|e| e.to_string())?
+        .timeout(req_timeout);
+    if let Some(ref raw_url) = cand {
+        let parsed = url::Url::parse(raw_url).map_err(|e| e.to_string())?;
+        builder = builder.proxy(parsed);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn is_terminal_release_error(msg: &str) -> bool {
+    msg.contains("404")
+        || msg.contains("Not Found")
+        || msg.contains("release JSON")
+        || msg.contains("signature")
 }
 
 async fn query_remote_update(
@@ -745,33 +770,19 @@ async fn query_remote_update(
     proxy_cfg: &ProxySettings,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     let endpoint = latest_manifest_url()?;
-    let candidates = build_proxy_candidates(proxy_cfg);
-    let has_fallback = candidates.len() > 1;
+    let candidates = build_updater_proxy_candidates(proxy_cfg);
     let mut last_err = String::new();
 
     for cand in candidates {
-        let req_timeout = if cand.is_none() && has_fallback {
-            std::time::Duration::from_secs(4)
+        let req_timeout = if cand.is_some() {
+            std::time::Duration::from_secs(10)
         } else {
-            std::time::Duration::from_secs(15)
+            std::time::Duration::from_secs(12)
         };
-        let mut builder = match app.updater_builder().endpoints(vec![endpoint.clone()]) {
-            Ok(b) => b.timeout(req_timeout),
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Some(ref raw_url) = cand {
-            match url::Url::parse(raw_url) {
-                Ok(parsed) => builder = builder.proxy(parsed),
-                Err(e) => {
-                    last_err = e.to_string();
-                    continue;
-                }
-            }
-        }
-        let updater = match builder.build() {
+        let updater = match build_updater_for_candidate(app, &endpoint, &cand, req_timeout) {
             Ok(u) => u,
             Err(e) => {
-                last_err = e.to_string();
+                last_err = e;
                 continue;
             }
         };
@@ -779,11 +790,7 @@ async fn query_remote_update(
             Ok(res) => return Ok(res),
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("404")
-                    || msg.contains("Not Found")
-                    || msg.contains("release JSON")
-                    || msg.contains("signature")
-                {
+                if is_terminal_release_error(&msg) {
                     return Err(msg);
                 }
                 last_err = msg;
@@ -852,26 +859,62 @@ async fn install_app_update(
     hub: State<'_, Arc<SidecarHub>>,
 ) -> Result<(), String> {
     let proxy_cfg = hub.settings.lock().await.proxy.clone();
-    let update = query_remote_update(&app, &proxy_cfg)
-        .await?
-        .ok_or_else(|| "当前没有可安装的新版本".to_string())?;
+    let endpoint = latest_manifest_url()?;
+    let candidates = build_updater_proxy_candidates(&proxy_cfg);
+    let mut last_err = String::new();
+    let mut downloaded_pair: Option<(tauri_plugin_updater::Update, Vec<u8>)> = None;
 
-    let mut downloaded: u64 = 0;
-    let app_for_progress = app.clone();
-    let bytes = update
-        .download(
-            move |chunk_len, content_len| {
-                downloaded += chunk_len as u64;
-                let pct = content_len
-                    .filter(|&total| total > 0)
-                    .map(|total| ((downloaded as f64 / total as f64) * 100.0).round() as u32)
-                    .unwrap_or(0);
-                let _ = app_for_progress.emit("sidecar-update-progress", pct);
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| format!("下载更新包失败: {}", e))?;
+    for cand in candidates {
+        let req_timeout = std::time::Duration::from_secs(180);
+        let updater = match build_updater_for_candidate(&app, &endpoint, &cand, req_timeout) {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let update = match updater.check().await {
+            Ok(Some(u)) => u,
+            Ok(None) => return Err("当前没有可安装的新版本".to_string()),
+            Err(e) => {
+                let msg = e.to_string();
+                if is_terminal_release_error(&msg) {
+                    return Err(format!("获取更新清单失败: {}", msg));
+                }
+                last_err = msg;
+                continue;
+            }
+        };
+
+        let mut downloaded: u64 = 0;
+        let app_for_progress = app.clone();
+        let _ = app.emit("sidecar-update-progress", 0u32);
+        match update
+            .download(
+                move |chunk_len, content_len| {
+                    downloaded += chunk_len as u64;
+                    let pct = content_len
+                        .filter(|&total| total > 0)
+                        .map(|total| ((downloaded as f64 / total as f64) * 100.0).round() as u32)
+                        .unwrap_or(0);
+                    let _ = app_for_progress.emit("sidecar-update-progress", pct);
+                },
+                || {},
+            )
+            .await
+        {
+            Ok(bytes) => {
+                downloaded_pair = Some((update, bytes));
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    let (update, bytes) =
+        downloaded_pair.ok_or_else(|| format!("下载更新包失败: {}", last_err))?;
 
     hub.shutdown_all().await;
 
@@ -1122,4 +1165,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemini Sidecar");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_updater_proxy_candidates_prioritize_proxy_when_enabled() {
+        let mut cfg = ProxySettings::default();
+        cfg.enabled = true;
+        cfg.host = "127.0.0.1".to_string();
+        cfg.port = 10808;
+        cfg.scheme = "auto".to_string();
+
+        let auto_cands = build_updater_proxy_candidates(&cfg);
+        assert_eq!(auto_cands.len(), 3);
+        assert!(auto_cands[0].as_deref().unwrap_or("").starts_with("http"));
+        assert!(auto_cands[1].as_deref().unwrap_or("").starts_with("socks5h"));
+        assert!(auto_cands[2].is_none());
+
+        cfg.enabled = false;
+        let disabled_cands = build_updater_proxy_candidates(&cfg);
+        assert_eq!(disabled_cands, vec![None]);
+    }
 }

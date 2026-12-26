@@ -44,9 +44,48 @@ function toggleLogDetail(id: string) {
   expandedLogs.value[id] = !expandedLogs.value[id];
 }
 
-// Editable settings copy
-const settingsDraft = ref<SidecarSettings | null>(null);
-const bypassDomainsText = ref("");
+// Local proxy editable draft (only proxy text/select fields use scoped manual save; switches save instantly)
+const proxyDraftInitialized = ref(false);
+const savingSettingKey = ref<string | null>(null);
+const proxyDraft = reactive({
+  host: "127.0.0.1",
+  port: 10808,
+  scheme: "auto" as "auto" | "socks5h" | "http",
+  bypassText: "",
+});
+
+function parseBypassDomains(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function syncProxyDraft(settings: SidecarSettings) {
+  proxyDraft.host = settings.proxy.host;
+  proxyDraft.port = settings.proxy.port;
+  proxyDraft.scheme = settings.proxy.scheme;
+  proxyDraft.bypassText = settings.proxy.bypassDomains.join(", ");
+  proxyDraftInitialized.value = true;
+}
+
+const isProxyDirty = computed<boolean>(() => {
+  const saved = snapshot.value?.settings.proxy;
+  if (!saved || !proxyDraftInitialized.value) return false;
+  const draftHost = proxyDraft.host.trim();
+  const draftPort = Number(proxyDraft.port);
+  const draftBypass = parseBypassDomains(proxyDraft.bypassText).join(",");
+  const savedBypass = saved.bypassDomains
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(",");
+  return (
+    draftHost !== saved.host.trim() ||
+    draftPort !== saved.port ||
+    proxyDraft.scheme !== saved.scheme ||
+    draftBypass !== savedBypass
+  );
+});
 
 // External config import modal
 const showImportModal = ref(false);
@@ -110,9 +149,8 @@ async function refreshSnapshot(syncSettings = false) {
   try {
     const data = await sidecarApi.getSnapshot();
     snapshot.value = data;
-    if (syncSettings || !settingsDraft.value) {
-      settingsDraft.value = JSON.parse(JSON.stringify(data.settings));
-      bypassDomainsText.value = data.settings.proxy.bypassDomains.join(", ");
+    if (syncSettings || !proxyDraftInitialized.value || !isProxyDirty.value) {
+      syncProxyDraft(data.settings);
     }
     if (activeLogServerId.value) {
       const exists = data.devServers.some((d) => d.id === activeLogServerId.value);
@@ -708,18 +746,71 @@ async function handleClearLogs() {
   await refreshSnapshot(false);
 }
 
-async function handleSaveSettings() {
-  if (!settingsDraft.value) return;
-  settingsDraft.value.proxy.bypassDomains = bypassDomainsText.value
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+async function handleToggleGeneralSetting(
+  key: "launchAtLogin" | "minimizeToTray" | "autoInjectBridge",
+  enabled: boolean,
+  label: string
+) {
+  if (!snapshot.value) return;
+  const next: SidecarSettings = JSON.parse(JSON.stringify(snapshot.value.settings));
+  next[key] = enabled;
+  savingSettingKey.value = key;
   try {
-    await sidecarApi.updateSettings(settingsDraft.value);
-    await refreshSnapshot(true);
-    showToast("设置已保存");
+    const saved = await sidecarApi.updateSettings(next);
+    snapshot.value.settings = saved;
+    showToast(`${label}已${saved[key] ? "开启" : "关闭"}`);
+  } catch (e) {
+    await refreshSnapshot(false);
+    showToast(`设置失败: ${String(e)}`);
+  } finally {
+    savingSettingKey.value = null;
+  }
+}
+
+async function handleToggleProxyEnabled(enabled: boolean) {
+  if (!snapshot.value) return;
+  const next: SidecarSettings = JSON.parse(JSON.stringify(snapshot.value.settings));
+  next.proxy.enabled = enabled;
+  savingSettingKey.value = "proxyEnabled";
+  try {
+    const saved = await sidecarApi.updateSettings(next);
+    snapshot.value.settings = saved;
+    showToast(`本地代理已${saved.proxy.enabled ? "开启" : "关闭"}`);
+  } catch (e) {
+    await refreshSnapshot(false);
+    showToast(`切换失败: ${String(e)}`);
+  } finally {
+    savingSettingKey.value = null;
+  }
+}
+
+async function handleSaveProxyConfig() {
+  if (!snapshot.value) return;
+  const cleanHost = proxyDraft.host.trim();
+  const cleanPort = Number(proxyDraft.port);
+  if (!cleanHost) {
+    showToast("请输入代理地址");
+    return;
+  }
+  if (!Number.isInteger(cleanPort) || cleanPort < 1 || cleanPort > 65535) {
+    showToast("端口号需在 1 ~ 65535 之间");
+    return;
+  }
+  const next: SidecarSettings = JSON.parse(JSON.stringify(snapshot.value.settings));
+  next.proxy.host = cleanHost;
+  next.proxy.port = cleanPort;
+  next.proxy.scheme = proxyDraft.scheme;
+  next.proxy.bypassDomains = parseBypassDomains(proxyDraft.bypassText);
+  savingSettingKey.value = "proxySave";
+  try {
+    const saved = await sidecarApi.updateSettings(next);
+    snapshot.value.settings = saved;
+    syncProxyDraft(saved);
+    showToast("代理配置已保存");
   } catch (e) {
     showToast(`保存失败: ${String(e)}`);
+  } finally {
+    savingSettingKey.value = null;
   }
 }
 
@@ -1391,13 +1482,90 @@ function formatTime(iso: string): string {
         </section>
 
         <!-- TAB 4: PREFERENCES -->
-        <section v-if="activeTab === 'bridge' && settingsDraft" class="pane">
+        <section v-if="activeTab === 'bridge' && snapshot" class="pane">
           <header class="top-app-bar">
             <h1 class="gradient-heading">偏好设置</h1>
-            <button class="btn-filled" @click="handleSaveSettings">保存</button>
           </header>
 
-          <!-- Card 1: Sandbox Bridge (Single-Row Compact) -->
+          <!-- Card 1: General Lifecycle Switches (Instant Save) -->
+          <div class="m3-card setting-section">
+            <div class="card-header" style="margin-bottom: 10px">
+              <div class="title-cluster">
+                <div class="icon-squircle sm hue-emerald">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                    <path
+                      d="M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42A6.92 6.92 0 0119 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.05.88-3.9 2.29-5.18l-1.42-1.42A8.962 8.962 0 003 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-2.74-1.23-5.18-3.17-6.83z"
+                    />
+                  </svg>
+                </div>
+                <span class="card-title">常规启动</span>
+              </div>
+            </div>
+
+            <div class="general-switch-grid">
+              <div class="general-switch-tile">
+                <span class="general-switch-label">开机静默自启</span>
+                <label class="m3-switch">
+                  <input
+                    type="checkbox"
+                    :checked="snapshot.settings.launchAtLogin"
+                    :disabled="savingSettingKey === 'launchAtLogin'"
+                    @change="
+                      handleToggleGeneralSetting(
+                        'launchAtLogin',
+                        ($event.target as HTMLInputElement).checked,
+                        '开机静默自启'
+                      )
+                    "
+                  />
+                  <span class="m3-switch-track"></span>
+                  <span class="m3-switch-thumb"></span>
+                </label>
+              </div>
+
+              <div class="general-switch-tile">
+                <span class="general-switch-label">关闭驻留托盘</span>
+                <label class="m3-switch">
+                  <input
+                    type="checkbox"
+                    :checked="snapshot.settings.minimizeToTray"
+                    :disabled="savingSettingKey === 'minimizeToTray'"
+                    @change="
+                      handleToggleGeneralSetting(
+                        'minimizeToTray',
+                        ($event.target as HTMLInputElement).checked,
+                        '关闭驻留托盘'
+                      )
+                    "
+                  />
+                  <span class="m3-switch-track"></span>
+                  <span class="m3-switch-thumb"></span>
+                </label>
+              </div>
+
+              <div class="general-switch-tile">
+                <span class="general-switch-label">启动自动注入</span>
+                <label class="m3-switch">
+                  <input
+                    type="checkbox"
+                    :checked="snapshot.settings.autoInjectBridge"
+                    :disabled="savingSettingKey === 'autoInjectBridge'"
+                    @change="
+                      handleToggleGeneralSetting(
+                        'autoInjectBridge',
+                        ($event.target as HTMLInputElement).checked,
+                        '启动自动注入'
+                      )
+                    "
+                  />
+                  <span class="m3-switch-track"></span>
+                  <span class="m3-switch-thumb"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: Sandbox Bridge (Single-Row Compact) -->
           <div class="m3-card setting-section">
             <div class="card-header">
               <div class="title-cluster">
@@ -1410,7 +1578,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">沙箱桥接</span>
                 <span
-                  v-for="b in snapshot?.bridges"
+                  v-for="b in snapshot.bridges"
                   :key="b.userId"
                   class="chip chip-pill mono"
                   :class="b.installed ? 'chip-connected' : 'chip-idle'"
@@ -1428,7 +1596,7 @@ function formatTime(iso: string): string {
             </div>
           </div>
 
-          <!-- Card 1.5: Google Drive Private Staging (Single-Row Compact) -->
+          <!-- Card 3: Google Drive Private Staging (Single-Row Compact) -->
           <div class="m3-card setting-section">
             <div class="card-header">
               <div class="title-cluster">
@@ -1453,43 +1621,46 @@ function formatTime(iso: string): string {
                   </svg>
                 </button>
                 <span
-                  v-if="snapshot?.gdrive.authorized"
+                  v-if="snapshot.gdrive.authorized"
                   class="chip chip-pill chip-connected mono"
                 >
                   <span class="status-dot dot-connected"></span>
                   {{ snapshot.gdrive.userEmail || "已授权" }}
                 </span>
                 <span v-else class="meta-tag">
-                  {{ snapshot?.gdrive.configured ? "待浏览器授权" : "未绑定" }}
+                  {{ snapshot.gdrive.configured ? "待浏览器授权" : "未绑定" }}
                 </span>
               </div>
               <div class="bar-actions">
                 <button
-                  v-if="snapshot?.gdrive.authorized"
+                  v-if="snapshot.gdrive.authorized"
                   @click="openGDriveModal"
                 >
                   换绑
                 </button>
                 <button
-                  v-if="snapshot?.gdrive.authorized || snapshot?.gdrive.configured"
+                  v-if="snapshot.gdrive.authorized || snapshot.gdrive.configured"
                   @click="handleDisconnectGDrive"
                 >
                   解绑
                 </button>
                 <button
-                  v-if="!snapshot?.gdrive.authorized"
+                  v-if="!snapshot.gdrive.authorized"
                   class="btn-tonal"
                   @click="openGDriveModal"
                 >
-                  {{ snapshot?.gdrive.configured ? "去授权" : "绑定账号" }}
+                  {{ snapshot.gdrive.configured ? "去授权" : "绑定账号" }}
                 </button>
               </div>
             </div>
           </div>
 
-          <!-- Card 2: Local Proxy -->
+          <!-- Card 4: Local Proxy (Pure Proxy Fields + Scoped Save Button + Auto Collapse) -->
           <div class="m3-card setting-section">
-            <div class="card-header" style="margin-bottom: 14px">
+            <div
+              class="card-header"
+              :style="snapshot.settings.proxy.enabled ? 'margin-bottom: 14px' : ''"
+            >
               <div class="title-cluster">
                 <div class="icon-squircle sm hue-blue">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -1499,28 +1670,58 @@ function formatTime(iso: string): string {
                   </svg>
                 </div>
                 <span class="card-title">本地代理</span>
-                <span class="meta-tag">直连优先 · 失败自动回退</span>
+                <span class="meta-tag">直连优先 · 更新优先走代理</span>
               </div>
-              <label class="m3-switch">
-                <input type="checkbox" v-model="settingsDraft.proxy.enabled" />
-                <span class="m3-switch-track"></span>
-                <span class="m3-switch-thumb"></span>
-              </label>
+
+              <div class="bar-actions">
+                <button
+                  v-if="snapshot.settings.proxy.enabled && isProxyDirty"
+                  type="button"
+                  class="btn-filled btn-xs"
+                  :disabled="savingSettingKey === 'proxySave'"
+                  @click="handleSaveProxyConfig"
+                >
+                  <span>{{ savingSettingKey === "proxySave" ? "保存中..." : "保存" }}</span>
+                </button>
+                <label class="m3-switch">
+                  <input
+                    type="checkbox"
+                    :checked="snapshot.settings.proxy.enabled"
+                    :disabled="savingSettingKey === 'proxyEnabled'"
+                    @change="
+                      handleToggleProxyEnabled(
+                        ($event.target as HTMLInputElement).checked
+                      )
+                    "
+                  />
+                  <span class="m3-switch-track"></span>
+                  <span class="m3-switch-thumb"></span>
+                </label>
+              </div>
             </div>
 
-            <div :class="['proxy-fields', { dimmed: !settingsDraft.proxy.enabled }]">
+            <div v-if="snapshot.settings.proxy.enabled" class="proxy-fields">
               <div class="form-grid-3">
                 <div>
                   <label class="m3-label">地址</label>
-                  <input v-model="settingsDraft.proxy.host" class="mono" />
+                  <input
+                    v-model="proxyDraft.host"
+                    class="mono"
+                    @keydown.enter="isProxyDirty && handleSaveProxyConfig()"
+                  />
                 </div>
                 <div>
                   <label class="m3-label">端口</label>
-                  <input type="number" v-model.number="settingsDraft.proxy.port" class="mono" />
+                  <input
+                    type="number"
+                    v-model.number="proxyDraft.port"
+                    class="mono"
+                    @keydown.enter="isProxyDirty && handleSaveProxyConfig()"
+                  />
                 </div>
                 <div>
                   <label class="m3-label">协议</label>
-                  <select v-model="settingsDraft.proxy.scheme">
+                  <select v-model="proxyDraft.scheme">
                     <option value="auto">自动协商</option>
                     <option value="socks5h">SOCKS5h</option>
                     <option value="http">HTTP</option>
@@ -1531,47 +1732,10 @@ function formatTime(iso: string): string {
               <div style="margin-top: 12px">
                 <label class="m3-label">直连白名单</label>
                 <input
-                  v-model="bypassDomainsText"
+                  v-model="proxyDraft.bypassText"
                   placeholder="localhost, 127.0.0.1, *.local, 192.168.*"
                   class="mono"
-                />
-              </div>
-            </div>
-
-            <div class="prefs-row">
-              <label class="check-label">
-                <input
-                  type="checkbox"
-                  class="m3-check"
-                  v-model="settingsDraft.launchAtLogin"
-                />
-                <span>开机静默自启</span>
-              </label>
-
-              <label class="check-label">
-                <input
-                  type="checkbox"
-                  class="m3-check"
-                  v-model="settingsDraft.minimizeToTray"
-                />
-                <span>关闭驻留托盘</span>
-              </label>
-
-              <label class="check-label">
-                <input
-                  type="checkbox"
-                  class="m3-check"
-                  v-model="settingsDraft.autoInjectBridge"
-                />
-                <span>启动注入桥接</span>
-              </label>
-
-              <div class="inline-field">
-                <span class="m3-label-inline">大文本落盘</span>
-                <input
-                  type="number"
-                  v-model.number="settingsDraft.spillThresholdChars"
-                  class="mono small-num"
+                  @keydown.enter="isProxyDirty && handleSaveProxyConfig()"
                 />
               </div>
             </div>
@@ -1627,7 +1791,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.2" }}
+                  v{{ updateStatus?.currentVersion || "0.1.3" }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"
@@ -2704,9 +2868,27 @@ function formatTime(iso: string): string {
   margin-bottom: 12px;
 }
 
-.proxy-fields.dimmed {
-  opacity: 0.45;
-  pointer-events: none;
+.general-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.general-switch-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-radius: var(--md-shape-md);
+  background: var(--surface-code);
+  border: 1px solid var(--border-card);
+}
+
+.general-switch-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
 }
 
 .form-grid-3 {
@@ -2727,16 +2909,6 @@ function formatTime(iso: string): string {
   font-weight: 600;
   color: var(--text-muted);
   margin-bottom: 5px;
-}
-
-.prefs-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-card);
 }
 
 .check-label {
