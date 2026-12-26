@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { sidecarApi } from "./api";
@@ -122,10 +123,16 @@ const devOnlyErrors = ref(false);
 const devLogLines = ref<string[]>([]);
 
 // Auto-updater state
+const LAST_UPDATE_CHECK_KEY = "gsc-last-update-check";
+const currentAppVersion = ref("0.1.7");
 const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
 const updateProgress = ref<number>(0);
+const lastUpdateCheckedAt = ref<number | null>((() => {
+  const raw = Number(localStorage.getItem(LAST_UPDATE_CHECK_KEY));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
+})());
 
 // Google Drive private staging modal state
 const showGDriveModal = ref(false);
@@ -222,6 +229,11 @@ onMounted(async () => {
   document.addEventListener("visibilitychange", handleDomVisibilityChange);
 
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    getVersion()
+      .then((v) => {
+        if (v) currentAppVersion.value = v;
+      })
+      .catch(() => {});
     try {
       isWindowVisible.value = await getCurrentWindow().isVisible();
     } catch {
@@ -872,6 +884,12 @@ async function handleCopySkillPrompt() {
   }
 }
 
+function formatCheckTimestamp(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 async function handleCheckUpdate(silent = false) {
   if (checkingUpdate.value || installingUpdate.value) return;
   checkingUpdate.value = true;
@@ -889,6 +907,10 @@ async function handleCheckUpdate(silent = false) {
   } catch (e) {
     if (!silent) showToast(String(e));
   } finally {
+    const doneAt = Date.now();
+    lastUpdateCheckMs = doneAt;
+    lastUpdateCheckedAt.value = doneAt;
+    localStorage.setItem(LAST_UPDATE_CHECK_KEY, String(doneAt));
     checkingUpdate.value = false;
   }
 }
@@ -1801,7 +1823,7 @@ function formatTime(iso: string): string {
                 </div>
                 <span class="card-title">版本更新</span>
                 <span class="meta-tag mono">
-                  v{{ updateStatus?.currentVersion || "0.1.5" }}
+                  v{{ updateStatus?.currentVersion || currentAppVersion }}
                 </span>
                 <span
                   v-if="updateStatus?.hasUpdate"
@@ -1816,6 +1838,12 @@ function formatTime(iso: string): string {
                   class="meta-tag"
                 >
                   {{ updateStatus.statusMessage }}
+                </span>
+                <span
+                  v-if="lastUpdateCheckedAt"
+                  class="update-checked-at"
+                >
+                  上次检查 {{ formatCheckTimestamp(lastUpdateCheckedAt) }}
                 </span>
               </div>
 
@@ -2675,6 +2703,14 @@ function formatTime(iso: string): string {
   border-radius: 6px;
 }
 
+.update-checked-at {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  opacity: 0.86;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .target-ellipsis {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -2880,8 +2916,8 @@ function formatTime(iso: string): string {
 
 .general-switch-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 12px;
+  grid-template-columns: 1fr;
+  gap: 8px;
 }
 
 .general-switch-tile {

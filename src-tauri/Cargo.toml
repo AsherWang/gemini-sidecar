@@ -1,6 +1,6 @@
 [package]
 name = "gemini-sidecar"
-version = "0.1.6"
+version = "0.1.7"
 description = "Native Windows tray sidecar for Gemini App — zero-popup local MCP gateway, stateful dev servers, Git, and smart proxy routing."
 authors = ["AsherWang"]
 license = "MIT"
