@@ -42,15 +42,15 @@ node scripts/generate-icons.mjs
 2. **极简低文字密度 UI 红线**：
    - 保持 Google Material You **Gemini Daylight**（冰蓝底壳 `#eef3fa` + 纯白内嵌圆角画布 + 极光渐变 + 语义彩色圆角图标块）默认主题与 **Ocean Slate Dark**（`#151c2c`）一键切换。
    - **严禁堆砌说明性长段落**：保持 `216px` 窄侧栏与四字中文导航（`MCP 服务` / `驻留进程` / `调用记录` / `偏好设置` / `如何开始`），顶栏不写技术副标题；首次复制 Skill 指引统一放在底部 `如何开始` 页签（`偏好设置` 中不重复放置）；`驻留进程` 不放手动路径启动表单；工具详情按钮保持圆圈信息图标 `ⓘ`（点击打开**只读**的方法与结构化参数说明弹窗，**不放** JSON 输入框与运行按钮）；`调用记录` 保持单行折叠流；路径列表浓缩为悬停看完整路径的状态胶囊。
-3. **互补镂空图标与缓存红线**：
-   - 应用、托盘与侧栏图标为**实心正圆 + 中心真实透明（`alpha = 0` / SVG `evenodd`）C1 连续 Gemini 四芒内凹菱形负空间镂空**，四向色彩严格对齐官方 Gemini 四色（上红 `#F23E34`、左黄 `#FFBC00`、下绿 `#1CB054`、右 Gemini 蓝 `#2B80FF`），统一由 `scripts/generate-icons.mjs` 生成。
-   - 必须保留 `src-tauri/build.rs` 中的 `cargo:rerun-if-changed=icons/*` 以及 `lib.rs` 中的 `include_bytes!` 依赖追踪与 `main_win.set_icon` 运行时注入，防止 Cargo 过程宏增量缓存或 Windows Explorer `iconcache.db` 导致任务栏图标不刷新。
+3. **互补镂空图标、半开纸箱安装包图标与缓存红线**：
+   - 应用、托盘与侧栏图标为**实心正圆 + 中心真实透明（`alpha = 0` / SVG `evenodd`）C1 连续 Gemini 四芒内凹菱形负空间镂空**，四向色彩严格对齐官方 Gemini 四色（上红 `#F23E34`、左黄 `#FFBC00`、下绿 `#1CB054`、右 Gemini 蓝 `#2B80FF`）；Windows NSIS 安装包图标（`src-tauri/icons/installer-icon.ico`，绑定于 `bundle.windows.nsis.installerIcon`）为**2.5D 半开牛皮纸箱 + 内部嵌入同款互补镂空圆形 App Logo**，两者均统一由 `scripts/generate-icons.mjs` 零依赖生成。
+   - 必须保留 `src-tauri/build.rs` 中的 `cargo:rerun-if-changed=icons/*`（含 `installer-icon.ico`）以及 `lib.rs` 中的 `include_bytes!` 依赖追踪与 `main_win.set_icon` 运行时注入，防止 Cargo 过程宏增量缓存或 Windows Explorer `iconcache.db` 导致任务栏图标不刷新。
 4. **Windows 子进程兼容红线**：
    - 所有子进程必须加 `CREATE_NO_WINDOW` 并绑定 `WinJobObject`。
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.5）
+## 4. 当前进度（截至 v0.1.6）
 
 - [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
@@ -61,6 +61,7 @@ node scripts/generate-icons.mjs
 - [x] `README.md` 已补充醒目的居中互补镂空 Logo、AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
 - [x] `v0.1.2` 体验与健壮性全量打磨：Win32 命名互斥量单实例守护（二次启动自动唤醒托盘主窗）、Windows 注册表 `HKCU\...\Run` 开机静默自启（`--minimized`）、`stdio`/`HTTP` MCP 断连透明重连自愈、托盘隐藏零轮询 + Rust 事件推送刷新、7 天 TTL 临时落盘产物自动清理、`添加服务` 一键粘贴 `mcpServers` JSON 解析回填/批量导入、`驻留进程` `localhost:<port>` 胶囊一键浏览器打开、紧凑默认窗口尺寸（`960x640`，最小 `820x540`）。
 - [x] `v0.1.3` ~ `v0.1.5` 偏好设置信息架构重构与代理优先更新：移除顶栏全局「保存」按钮；拆出独立「常规启动」双列即时 `m3-switch` 开关卡片（仅保留 `开机静默自启` 与 `关闭驻留托盘` 拨动即存；`gsc.ps1` 固定在每次启动时自动同步最新脚本，并从界面隐藏低频 `大文本落盘` 控件）；「本地代理」默认折叠为单行（仅展示 `host:port` 胶囊、右侧「编辑」按钮与即时总开关，点击「编辑」展开表单、保存后自动收起）；客户端更新检测与安装包下载改为开启代理时优先走代理（180s 超时保障大包下载）、失败再回退直连，并在常驻超过 12 小时唤醒主窗口时自动静默复查更新。
+- [x] `v0.1.6` 定制 Windows NSIS 安装包专属图标（`src-tauri/icons/installer-icon.ico` & `installer-icon.png`，通过 `tauri.conf.json` 的 `bundle.windows.nsis.installerIcon` 接入）：替换为 2.5D 半开牛皮纸箱造型，内部自然嵌入互补镂空四色圆形 App Logo。
 
 ## 5. 下一步待办（按优先级排序）
 
