@@ -124,7 +124,7 @@ const devLogLines = ref<string[]>([]);
 
 // Auto-updater state
 const LAST_UPDATE_CHECK_KEY = "gsc-last-update-check";
-const currentAppVersion = ref("0.1.7");
+const currentAppVersion = ref("0.1.8");
 const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
@@ -1165,7 +1165,6 @@ function formatTime(iso: string): string {
                 </div>
                 <div class="tile-meta">
                   <div class="tile-title">{{ coreShortTitle(b.name) }}</div>
-                  <div class="tile-sub mono">{{ b.name }} · {{ b.toolCount }}</div>
                 </div>
               </div>
 
@@ -1263,9 +1262,6 @@ function formatTime(iso: string): string {
                       <span v-if="srv.toolCount > 0" class="meta-tag">
                         {{ srv.toolCount }} tools
                       </span>
-                    </div>
-                    <div class="target-ellipsis mono" :title="srv.summaryTarget">
-                      {{ srv.summaryTarget }}
                     </div>
                   </div>
                 </div>
@@ -2629,12 +2625,7 @@ function formatTime(iso: string): string {
   font-weight: 650;
   color: var(--text-primary);
   line-height: 1.2;
-}
-
-.tile-sub {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  margin-top: 2px;
+  white-space: nowrap;
 }
 
 .tile-right {
