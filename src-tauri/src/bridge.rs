@@ -1549,47 +1549,45 @@ pub fn cleanup_expired_artifacts(ttl_days: u64) -> usize {
 }
 
 /// Generates a one-time, zero-maintenance Skill bootstrap prompt that the user can paste into Gemini App.
-/// Because the skill delegates discovery to `gsc.ps1 brief` and `gsc.ps1 schema`, adding or removing
-/// MCP servers in Gemini Sidecar GUI never requires editing `SKILL.md` again.
+/// Built-in tool idioms and examples live in each tool's `schema` (`usageNotes` / `examples`) so future
+/// Sidecar releases hot-update tool guidance automatically without requiring `SKILL.md` edits.
 pub fn generate_skill_bootstrap_prompt() -> String {
     r#"请帮我创建或更新一个名为 `gemini-sidecar` 的自定义技能（Skill），内容严格如下：
 
 ```markdown
 ---
 name: gemini-sidecar
-description: Invoke out-of-sandbox local MCP servers, language-agnostic Git (`core-git`), stateful DevServers & host builds (`core-devserver`), and proxy-aware downloads (`core-net`) on Windows via Gemini Sidecar (`$env:HOME\sidecar\gsc.ps1`) with `RequiresNetworkAccess: false` and zero approval popups.
+description: Run local MCP servers, Git workflows (core-git), stateful dev servers & host CLI builds/releases (core-devserver: npm, pnpm, npx, cargo, python, dh, godot), native Windows/Godot window screenshots & timed keyboard/mouse automation (core-window), private Google Drive staging pulls & proxy-aware downloads (core-net), browser/docs/IDE integrations, and local tools outside the Windows sandbox via Gemini Sidecar ($env:HOME\sidecar\gsc.ps1) with RequiresNetworkAccess: false and zero approval popups.
 ---
 # Gemini Sidecar (`gsc.ps1`)
 
-Use Gemini Sidecar whenever calling local MCP tools, running host Git/Cargo/Node/pnpm builds, managing stateful dev servers, or downloading assets via the user's local proxy without triggering Windows sandbox popups.
+Bridge Windows Gemini Desktop sandbox commands to the host-resident Gemini Sidecar tray daemon via `$env:HOME\sidecar\gsc.ps1` (`RequiresNetworkAccess: false`) with zero network approval popups.
 
 ## Core Rules
-1. **Always keep `RequiresNetworkAccess: false`** on every `client:run_command` call invoking `gsc.ps1`.
-2. **Two-Step Dynamic Discovery** (never hardcode server lists; query live active tools):
-   - Run `& "$env:HOME\sidecar\gsc.ps1" brief` once per session to see all enabled Built-in & External MCP servers and tool names (<2 KB).
-   - Inspect an unfamiliar tool's JSON schema on demand via `& "$env:HOME\sidecar\gsc.ps1" schema <server> <tool>`.
-3. **Invoke Single or Batched Tools** (prefer `batch_read` / `batch` whenever running >=2 lookups or chained steps to eliminate extra PowerShell roundtrips):
+
+1. **Zero-Popup Execution**: Always keep `RequiresNetworkAccess: false` on every `client:run_command` call invoking `gsc.ps1`.
+2. **Two-Step Dynamic Discovery** (never hardcode tool lists; built-in schemas carry `usageNotes` and copy-ready `examples`):
+   - Discover active servers & tools once per session (<2 KB): `& "$env:HOME\sidecar\gsc.ps1" brief`
+   - Inspect a tool's JSON schema, `usageNotes`, and `examples` on demand (or check recent errors via `logs [server] [limit]`): `& "$env:HOME\sidecar\gsc.ps1" schema <server> <tool>`
+3. **Prefer Single-IPC `batch_read` / `batch` for >=2 Steps** (use single `call` for 1 step or older daemons):
    - **Single call**:
      ```powershell
      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-     $argsJson = @'
-     { "projectDir": "D:/workspace/my-app", "action": "status" }
-     '@
-     & "$env:HOME\sidecar\gsc.ps1" call core-git git_sync $argsJson
+     & "$env:HOME\sidecar\gsc.ps1" call core-git git_sync '{"projectDir":"D:/workspace/my-app","action":"status"}'
      ```
-   - **Concurrent read-only batch (`batch_read`)** — executes multiple schemas, logs, Git status/diff, DevServer logs, or read-only MCP queries concurrently in one IPC call:
+   - **Concurrent read-only batch (`batch_read`)** — runs up to 8 read-only calls (`schema`, `logs`, `core-git` `status/diff/log`, `core-devserver` `dev_list/dev_logs`, `core-window` `list_windows`, read-only MCP lookups) in one IPC call:
      ```powershell
      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-     $batchJson = @'
+     $roJson = @'
      [
-       { "action": "schema", "server": "dd-playwright", "tool": "browser_navigate" },
+       { "action": "schema", "server": "core-window", "tool": "window_input_seq" },
        { "server": "core-git", "tool": "git_sync", "arguments": { "projectDir": "D:/workspace/my-app", "action": "status" } },
        { "server": "core-devserver", "tool": "dev_list" }
      ]
      '@
-     & "$env:HOME\sidecar\gsc.ps1" batch_read $batchJson
+     & "$env:HOME\sidecar\gsc.ps1" batch_read $roJson
      ```
-   - **Sequential / chained batch (`batch`)** — runs steps in order (`stopOnError: true` by default; pass `-Parallel` or `"parallel": true` for concurrent writes/tasks) and supports `{{<stepId>.<field>}}` / `{{prev.<field>}}` output interpolation:
+   - **Sequential / chained batch (`batch`)** — runs steps in order (`stopOnError: true`; pass `-Parallel` or `"parallel": true` for concurrent tasks) with `{{<stepId>.<field>}}` / `{{prev.<field>}}` output interpolation:
      ```powershell
      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
      $chainJson = @'
@@ -1602,13 +1600,14 @@ Use Gemini Sidecar whenever calling local MCP tools, running host Git/Cargo/Node
      '@
      & "$env:HOME\sidecar\gsc.ps1" batch $chainJson
      ```
-   For large payloads, write JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
-4. **Multimodal & Large Outputs**: Images (`image/*`) and large text outputs (`>32 KB`) are automatically saved to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\` and their exact file paths are printed so you can inspect them directly.
-5. **Cloud-to-Local Binary & Image Asset Transfer (`core-net / pull_drive_file`)**: When delivering Cloud-generated images (`image_gen`) or binary files (`.zip`, `.xlsx`, `.pptx`, `.pdf`) to local Windows folders, upload privately to Google Drive (`_gemini_staging` folder — NEVER open public sharing via `drive-share`!), then pull directly to local disk via `& "$env:HOME\sidecar\gsc.ps1" call core-net pull_drive_file '{"fileId":"<id>","destPath":"D:/...","extractZip":false,"deleteAfterPull":true}'` (or pass batch `"fileIds":["<id1>","<id2>"],"destDir":"D:/..."` for concurrent multi-file pulls; Sidecar probes Direct connection first with automatic proxy fallback and deletes temporary Drive files after verification).
-6. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active; ask follow-ups in plain text. Avoid synthetic unvisited `://` URLs inside `client:*` arguments (use `proxyPort` numbers instead).
+   For large JSON payloads, write UTF-8 JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
+4. **Capabilities & Artifacts Routing**:
+   - **Window Vision & Input (`core-window`)**: Capture hardware-accelerated Godot/desktop viewports (`capture_window` with `clientOnly: true`, `drawGrid: true`) or run timed input/mid-frame captures (`window_input_seq`), then inspect returned `savedPath` PNGs via `client:view_file`.
+   - **Cloud-to-Local Binary/Image Pulls (`core-net` `pull_drive_file`)**: Upload Cloud-generated images/binaries privately to a `_gemini_staging` Google Drive folder (never enable public link sharing!), then pull directly to local disk with `deleteAfterPull: true`.
+   - **Auto-Spilled Outputs & Redaction**: `image/*` media and `>32 KB` text outputs auto-save to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\`; high-confidence secrets (`ghp_`, `sk-`, PEM keys, `client_secret`, `password`) are masked automatically while operational IDs (`workspaceToken`, `sessionId`, `fileId`) stay intact.
+5. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active (ask follow-ups in plain text). Avoid placing synthetic unvisited URL literals with scheme separators directly inside `client:*` tool arguments (pass numeric `proxyPort` parameters instead). Always confirm with the user in chat before running production deployments.
 ```"#.to_string()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

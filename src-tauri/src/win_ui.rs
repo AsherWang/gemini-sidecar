@@ -1620,7 +1620,10 @@ pub fn builtin_window_tools() -> Vec<McpToolSchema> {
                         "type": "boolean",
                         "description": "Include taskbar-minimized windows (default true)"
                     }
-                }
+                },
+                "examples": [
+                    { "query": "godot" }
+                ]
             }),
         },
         McpToolSchema {
@@ -1653,7 +1656,14 @@ pub fn builtin_window_tools() -> Vec<McpToolSchema> {
                         "type": "string",
                         "description": "Optional explicit local .png file path; defaults to $GEMINI_WORKSPACE_DIR/sidecar-artifacts/"
                     }
-                }
+                },
+                "usageNotes": [
+                    "Pass clientOnly=true for games/apps so (0,0) aligns with the inner drawable viewport, and inspect the returned savedPath PNG via client:view_file.",
+                    "Enable drawGrid=true before clicking UI buttons to read exact pixel coordinates from the overlaid 100px/200px ruler."
+                ],
+                "examples": [
+                    { "process": "godot", "clientOnly": true, "drawGrid": true }
+                ]
             }),
         },
         McpToolSchema {
@@ -1694,11 +1704,30 @@ pub fn builtin_window_tools() -> Vec<McpToolSchema> {
                     "maxWidth": { "type": "number" },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered actions: {action:'wait',ms:90} | {action:'key_press',key:'J',holdMs:30} | {action:'key_down',key:'D'} | {action:'key_up',key:'D'} | {action:'type_text',text:'hello'} | {action:'click',x:320,y:240,button:'left',count:1} | {action:'mouse_move',x:100,y:100} | {action:'drag',fromX:100,fromY:100,toX:300,toY:200,durationMs:180} | {action:'scroll',x:320,y:240,deltaY:-240} | {action:'capture',label:'slash_apex'}",
+                        "description": "Ordered actions: {action:'wait',ms:90} | {action:'key_press',key:'J',holdMs:30} | {action:'key_down',key:'D'} | {action:'key_up',key:'D'} | {action:'type_text',text:'hello'} | {action:'click',x:320,y:240,button:'left',count:1} | {action:'mouse_move',x:100,y:100} | {action:'drag',fromX:100,fromY:100,toX:300,toY:200,durationMs:180} | {action:'scroll',x:320,y:240,deltaY:-240} | {action:'capture',label:'slash_apex',clientOnly:true}",
                         "items": { "type": "object" }
                     }
                 },
-                "required": ["steps"]
+                "required": ["steps"],
+                "usageNotes": [
+                    "Briefly focuses the target window; automatically aborts and releases all held keys if focus is lost or the user physically moves the mouse >65px.",
+                    "Insert {action:'capture', label:'...', clientOnly:true} mid-sequence to verify transient attack/animation frames."
+                ],
+                "examples": [
+                    {
+                        "process": "godot",
+                        "coordinateSpace": "client",
+                        "steps": [
+                            { "action": "key_down", "key": "D" },
+                            { "action": "wait", "ms": 150 },
+                            { "action": "key_up", "key": "D" },
+                            { "action": "key_press", "key": "J", "holdMs": 30 },
+                            { "action": "wait", "ms": 80 },
+                            { "action": "capture", "label": "attack_apex", "clientOnly": true }
+                        ],
+                        "captureAfter": true
+                    }
+                ]
             }),
         },
     ]

@@ -498,7 +498,11 @@ pub fn builtin_git_tools() -> Vec<McpToolSchema> {
                     "staged": { "type": "boolean", "description": "Show --staged diff" },
                     "stashAction": { "type": "string", "enum": ["list", "push", "pop", "apply"] }
                 },
-                "required": ["projectDir", "action"]
+                "required": ["projectDir", "action"],
+                "examples": [
+                    { "projectDir": "D:/workspace/my-app", "action": "status" },
+                    { "projectDir": "D:/workspace/my-app", "action": "commit", "files": ["."], "message": "feat: add module" }
+                ]
             }),
         },
     ]
@@ -555,10 +559,14 @@ pub fn builtin_devserver_tools() -> Vec<McpToolSchema> {
                     "projectDir": { "type": "string" },
                     "command": { "type": "string", "description": "Executable name (e.g. pnpm, npm, cargo, node, python, godot)" },
                     "args": { "type": "array", "items": { "type": "string" } },
-                    "useProxy": { "type": "boolean" },
+                    "useProxy": { "type": "boolean", "description": "Inject local proxy env vars (enable when cargo/npm needs to fetch remote packages)" },
                     "timeoutSec": { "type": "number" }
                 },
-                "required": ["projectDir", "command"]
+                "required": ["projectDir", "command"],
+                "examples": [
+                    { "projectDir": "D:/workspace/my-app", "command": "pnpm", "args": ["run", "build"] },
+                    { "projectDir": "D:/workspace/my-app/src-tauri", "command": "cargo", "args": ["check"], "useProxy": true }
+                ]
             }),
         },
     ]
@@ -645,7 +653,14 @@ pub fn builtin_net_tools() -> Vec<McpToolSchema> {
                     "destDir": { "type": "string", "description": "Target directory for batch fileIds / items" },
                     "extractZip": { "type": "boolean", "description": "Automatically extract ZIP archive into destination folder (default false)" },
                     "deleteAfterPull": { "type": "boolean", "description": "Automatically delete temporary staging file(s) from Google Drive after local write succeeds (default true)" }
-                }
+                },
+                "usageNotes": [
+                    "Upload Cloud-generated images or binary deliverables privately to a _gemini_staging Drive folder (never enable public link sharing), then pull to local disk with deleteAfterPull=true."
+                ],
+                "examples": [
+                    { "fileId": "<drive_file_id>", "destPath": "D:/workspace/app/assets/hero.png", "extractZip": false, "deleteAfterPull": true },
+                    { "fileIds": ["<id1>", "<id2>"], "destDir": "D:/workspace/app/assets", "deleteAfterPull": true }
+                ]
             }),
         },
     ]

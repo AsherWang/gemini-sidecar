@@ -13,7 +13,7 @@
 | `gdrive.rs` | 本地回环 Google Drive OAuth 2.0 授权（持久化于 `%LOCALAPPDATA%\GeminiSidecar\gdrive_auth.json` 并自动续期 `refresh_token`），支持按私有 `fileId` 单文件或并发批量直拉、`.zip` 自动解压及落盘校验后自动清理云盘临时中转文件。 |
 | `mcp_client.rs` | 外部 `stdio` 与 `streamable-http` MCP 连接池：支持单服务独立代理开关、`stderr` 尾部缓冲、断连自动重连与超时 `notifications/cancelled` 通知。 |
 | `config.rs` | `%LOCALAPPDATA%\GeminiSidecar` 原子配置读写（含 `.bak` 快照）、宿主机工具链（`fnm` / `nvm` / `pnpm` / `cargo` / `uvx`）路径探测、Antigravity / Cursor / Claude Desktop 配置扫描与一键粘贴 JSON 导入。 |
-| `bridge.rs` | 沙箱目录 `%USERPROFILE%\.gemini\users\*` 探测与 `sidecar/gsc.ps1` 自动注入、退避式无锁 NTFS IPC 队列、7 天 TTL 产物清理、单次 IPC 批量编排引擎（`batch_read` 最多 32 步 8 路并发 + 原子只读预检；`batch` 顺序 `{{<stepId>.<field>}}` / `{{prev.<field>}}` 强类型跨步插值与缺值熔断；`argumentsRaw` 无损 UTF-8 JSON 透传；`logs` 最近调用诊断）以及动态 Skill 提示词生成。 |
+| `bridge.rs` | 沙箱目录 `%USERPROFILE%\.gemini\users\*` 探测与 `sidecar/gsc.ps1` 自动注入、退避式无锁 NTFS IPC 队列、7 天 TTL 产物清理、单次 IPC 批量编排引擎（`batch_read` 最多 32 步 8 路并发 + 原子只读预检；`batch` 顺序 `{{<stepId>.<field>}}` / `{{prev.<field>}}` 强类型跨步插值与缺值熔断；`argumentsRaw` 无损 UTF-8 JSON 透传；`logs` 最近调用诊断）以及**云端定型瘦路由 Skill（~55 行）+ 内置工具 `input_schema`（`usageNotes` / `examples`）按需自热更架构**。 |
 | `lib.rs` | Tauri 状态中枢、Win32 单实例唤醒、系统托盘菜单、托盘隐藏态零轮询事件推送、图标运行时注入，以及复用本地代理的 `tauri-plugin-updater` 更新器（12 小时唤醒静默复检、停机清锁后升级）。 |
 
 ## 2. 前端与构建脚本（`src/` & `scripts/`）
