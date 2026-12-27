@@ -24,6 +24,7 @@ export interface BuiltinModulesConfig {
   coreGit: boolean;
   coreDevserver: boolean;
   coreNet: boolean;
+  coreWindow: boolean;
 }
 
 export interface SidecarSettings {

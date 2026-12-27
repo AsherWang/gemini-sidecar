@@ -47,12 +47,18 @@ pub struct ToolchainPaths {
     pub extra_path_dirs: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinModulesConfig {
     pub core_git: bool,
     pub core_devserver: bool,
     pub core_net: bool,
+    #[serde(default = "default_true")]
+    pub core_window: bool,
 }
 
 impl Default for BuiltinModulesConfig {
@@ -61,6 +67,7 @@ impl Default for BuiltinModulesConfig {
             core_git: true,
             core_devserver: true,
             core_net: true,
+            core_window: true,
         }
     }
 }

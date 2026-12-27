@@ -1034,10 +1034,11 @@ dependencies = [
 
 [[package]]
 name = "gemini-sidecar"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "png",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -1,6 +1,6 @@
 [package]
 name = "gemini-sidecar"
-version = "0.1.9"
+version = "0.2.0"
 description = "Native Windows tray sidecar for Gemini App — zero-popup local MCP gateway, stateful dev servers, Git, and smart proxy routing."
 authors = ["AsherWang"]
 license = "MIT"
@@ -24,6 +24,7 @@ url = "2"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

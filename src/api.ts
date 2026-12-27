@@ -188,7 +188,7 @@ function createBrowserPreviewMock(): DashboardSnapshot {
         cargoPath: null,
         extraPathDirs: [],
       },
-      builtins: { coreGit: true, coreDevserver: true, coreNet: true },
+      builtins: { coreGit: true, coreDevserver: true, coreNet: true, coreWindow: true },
     },
     discoveredToolchains: {
       nodePath: "C:\\Program Files\\nodejs\\node.exe",

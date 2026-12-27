@@ -4,7 +4,9 @@ pub mod config;
 pub mod gdrive;
 pub mod mcp_client;
 pub mod models;
+pub mod redact;
 pub mod win_job;
+pub mod win_ui;
 
 use crate::bridge::{
     discover_sandbox_users, generate_skill_bootstrap_prompt, inject_bridges,
@@ -14,6 +16,7 @@ use crate::builtins::{
     builtin_devserver_tools, builtin_git_tools, builtin_net_tools, execute_builtin_devserver,
     execute_builtin_git, execute_builtin_net, DevServerManager,
 };
+use crate::win_ui::{builtin_window_tools, execute_builtin_window};
 use crate::config::{
     app_data_dir, discover_toolchains, load_servers, load_settings, save_servers, save_settings,
     scan_external_mcp_configs,
@@ -103,6 +106,12 @@ impl SidecarHub {
                 builtin_net_tools(),
                 "SOCKS5h/HTTP proxy auto-negotiated downloader & image probe",
             ),
+            (
+                "core-window",
+                settings.builtins.core_window,
+                builtin_window_tools(),
+                "Win32 DWM targeted window screenshot & millisecond input sequences",
+            ),
         ];
 
         for (name, enabled, tools, desc) in builtins_meta {
@@ -153,6 +162,11 @@ impl SidecarHub {
                 builtin_devserver_tools(),
             ),
             ("core-net", settings.builtins.core_net, builtin_net_tools()),
+            (
+                "core-window",
+                settings.builtins.core_window,
+                builtin_window_tools(),
+            ),
         ];
         for (name, enabled, tools) in builtins {
             if !enabled {
@@ -207,7 +221,7 @@ impl SidecarHub {
 
         lines.push(String::new());
         lines.push(
-            "Tip: Run `gsc.ps1 schema <server> <tool>` to inspect input parameters before calling unfamiliar tools."
+            "Tip: Use `gsc.ps1 schema <server> <tool>` to inspect schemas, or `gsc.ps1 batch_read '[...]'` / `gsc.ps1 batch '{...}'` to combine multiple calls into a single IPC roundtrip."
                 .to_string(),
         );
         lines.join("\n")
@@ -233,6 +247,12 @@ impl SidecarHub {
                     return Err("Built-in server 'core-net' is disabled".into());
                 }
                 return Ok(builtin_net_tools());
+            }
+            "core-window" => {
+                if !settings.builtins.core_window {
+                    return Err("Built-in server 'core-window' is disabled".into());
+                }
+                return Ok(builtin_window_tools());
             }
             _ => {}
         }
@@ -273,7 +293,10 @@ impl SidecarHub {
     }
 
     pub async fn restart_server(&self, server_name: &str) -> Result<ServerRuntimeStatus, String> {
-        if matches!(server_name, "core-git" | "core-devserver" | "core-net") {
+        if matches!(
+            server_name,
+            "core-git" | "core-devserver" | "core-net" | "core-window"
+        ) {
             return self
                 .all_server_statuses()
                 .await
@@ -315,7 +338,10 @@ impl SidecarHub {
         spill_threshold_chars: usize,
     ) -> Result<(Value, String, Vec<String>), String> {
         let started = std::time::Instant::now();
-        let args_preview = truncate_str(&serde_json::to_string(&arguments).unwrap_or_default(), 260);
+        let mut redacted_args_for_log = arguments.clone();
+        crate::redact::redact_json_value(&mut redacted_args_for_log);
+        let args_preview =
+            truncate_str(&serde_json::to_string(&redacted_args_for_log).unwrap_or_default(), 260);
         let settings = self.settings.lock().await.clone();
         let discovered = self.discovered_toolchains.lock().await.clone();
 
@@ -348,6 +374,13 @@ impl SidecarHub {
                     execute_builtin_net(tool_name, &arguments, &settings).await
                 }
             }
+            "core-window" => {
+                if !settings.builtins.core_window {
+                    Err("Built-in 'core-window' is disabled".into())
+                } else {
+                    execute_builtin_window(tool_name, &arguments, spill_dir).await
+                }
+            }
             _ => {
                 let spec_opt = self
                     .servers
@@ -370,7 +403,8 @@ impl SidecarHub {
 
         let duration_ms = started.elapsed().as_millis() as u64;
         match raw_result {
-            Ok(val) => {
+            Ok(mut val) => {
+                crate::redact::redact_json_value(&mut val);
                 let is_err_flag = val
                     .get("isError")
                     .and_then(|v| v.as_bool())
@@ -397,6 +431,7 @@ impl SidecarHub {
                 }
             }
             Err(err) => {
+                let clean_err = crate::redact::redact_secrets(&err);
                 self.push_call_log(CallLogEntry {
                     id: Uuid::new_v4().to_string(),
                     timestamp: Utc::now().to_rfc3339(),
@@ -406,11 +441,11 @@ impl SidecarHub {
                     duration_ms,
                     ok: false,
                     args_preview,
-                    response_preview: truncate_str(&err, 600),
+                    response_preview: truncate_str(&clean_err, 600),
                     spilled_files: Vec::new(),
                 })
                 .await;
-                Err(err)
+                Err(clean_err)
             }
         }
     }
@@ -515,7 +550,10 @@ async fn upsert_server(
     if name.is_empty() {
         return Err("Server name cannot be empty".into());
     }
-    if matches!(name.as_str(), "core-git" | "core-devserver" | "core-net") {
+    if matches!(
+        name.as_str(),
+        "core-git" | "core-devserver" | "core-net" | "core-window"
+    ) {
         return Err("Cannot overwrite reserved built-in server name".into());
     }
 
@@ -540,12 +578,16 @@ async fn toggle_server(
     name: String,
     enabled: bool,
 ) -> Result<Vec<ServerRuntimeStatus>, String> {
-    if matches!(name.as_str(), "core-git" | "core-devserver" | "core-net") {
+    if matches!(
+        name.as_str(),
+        "core-git" | "core-devserver" | "core-net" | "core-window"
+    ) {
         let mut settings = hub.settings.lock().await;
         match name.as_str() {
             "core-git" => settings.builtins.core_git = enabled,
             "core-devserver" => settings.builtins.core_devserver = enabled,
             "core-net" => settings.builtins.core_net = enabled,
+            "core-window" => settings.builtins.core_window = enabled,
             _ => {}
         }
         save_settings(&settings)?;
@@ -620,7 +662,7 @@ async fn import_external_servers(
     for spec in specs {
         if matches!(
             spec.name.as_str(),
-            "core-git" | "core-devserver" | "core-net"
+            "core-git" | "core-devserver" | "core-net" | "core-window"
         ) {
             continue;
         }
@@ -691,7 +733,11 @@ async fn get_dev_server_logs(
     id: String,
     only_errors: bool,
 ) -> Result<Vec<String>, String> {
-    hub.dev_servers.logs(&id, 200, only_errors).await
+    let lines = hub.dev_servers.logs(&id, 200, only_errors).await?;
+    Ok(lines
+        .into_iter()
+        .map(|l| crate::redact::redact_secrets(&l))
+        .collect())
 }
 
 #[tauri::command]

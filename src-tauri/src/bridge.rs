@@ -4,11 +4,11 @@ use crate::SidecarHub;
 use base64::Engine;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const GSC_PS1_SCRIPT: &str = r#"param(
     [Parameter(Position = 0)]
@@ -23,7 +23,9 @@ const GSC_PS1_SCRIPT: &str = r#"param(
     [Parameter(Position = 3)]
     [string]$ArgsJson = "{}",
 
-    [int]$TimeoutSec = 90,
+    [int]$TimeoutSec = 120,
+    [switch]$Parallel,
+    [switch]$ContinueOnError,
     [switch]$Raw
 )
 
@@ -60,32 +62,45 @@ if ($ageSec -gt 20) {
     throw "Gemini Sidecar heartbeat is stale (${ageSec}s old, PID $($hb.pid)). Please open or restart Gemini Sidecar."
 }
 
-$parsedArgs = @{}
-if ($Action -eq "call" -and -not [string]::IsNullOrWhiteSpace($ArgsJson)) {
-    $trimmed = $ArgsJson.Trim()
+function Read-JsonTextInput([string]$InputSpec) {
+    if ([string]::IsNullOrWhiteSpace($InputSpec)) { return "{}" }
+    $trimmed = $InputSpec.Trim()
     if ($trimmed -eq "-") {
         $stdinText = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF).Trim()
-        if ($stdinText) { $parsedArgs = $stdinText | ConvertFrom-Json }
+        if ([string]::IsNullOrWhiteSpace($stdinText)) { return "{}" }
+        return $stdinText
     } elseif ($trimmed.StartsWith("@")) {
         $argFile = $trimmed.Substring(1)
         if (-not (Test-Path $argFile)) { throw "Arguments file not found: $argFile" }
-        $rawArgs = (Read-TextWithRetry (Resolve-Path $argFile).Path).TrimStart([char]0xFEFF)
-        $parsedArgs = $rawArgs | ConvertFrom-Json
-    } else {
-        $parsedArgs = $trimmed | ConvertFrom-Json
+        return (Read-TextWithRetry (Resolve-Path $argFile).Path).TrimStart([char]0xFEFF).Trim()
     }
+    return $trimmed
+}
+
+$parsedArgs = @{}
+$rawArgsText = $null
+if ($Action -eq "call" -and -not [string]::IsNullOrWhiteSpace($ArgsJson)) {
+    $rawArgsText = Read-JsonTextInput $ArgsJson
+    $parsedArgs = $rawArgsText | ConvertFrom-Json
+} elseif ($Action -in @("batch", "batch_read")) {
+    $batchSource = if (-not [string]::IsNullOrWhiteSpace($Server)) { $Server } else { $ArgsJson }
+    $rawArgsText = Read-JsonTextInput $batchSource
+    $null = $rawArgsText | ConvertFrom-Json
 }
 
 $reqId = "gsc_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 $payloadObj = [ordered]@{
-    id           = $reqId
-    action       = $Action
-    server       = $Server
-    tool         = $Tool
-    arguments    = $parsedArgs
-    timeoutMs    = ($TimeoutSec * 1000)
-    raw          = [bool]$Raw
-    workspaceDir = [string]$env:GEMINI_WORKSPACE_DIR
+    id                   = $reqId
+    action               = $Action
+    server               = $Server
+    tool                 = $Tool
+    arguments            = $parsedArgs
+    argumentsRaw         = $rawArgsText
+    batchParallel        = [bool]$Parallel
+    batchContinueOnError = [bool]$ContinueOnError
+    timeoutMs            = ($TimeoutSec * 1000)
+    raw                  = [bool]$Raw
+    workspaceDir         = [string]$env:GEMINI_WORKSPACE_DIR
 }
 
 if (-not (Test-Path $reqDir))  { New-Item -ItemType Directory -Path $reqDir -Force | Out-Null }
@@ -323,14 +338,30 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
         .unwrap_or("brief");
     let server = req.get("server").and_then(|v| v.as_str()).unwrap_or("");
     let tool = req.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-    let arguments = req
+    let arguments_raw = req
+        .get("argumentsRaw")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parsed_raw: Option<Result<Value, String>> = arguments_raw.map(|s| {
+        serde_json::from_str::<Value>(s).map_err(|e| format!("Invalid JSON payload: {}", e))
+    });
+    let fallback_arguments = req
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let flag_parallel = req
+        .get("batchParallel")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let flag_continue_on_error = req
+        .get("batchContinueOnError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let timeout_ms = req
         .get("timeoutMs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(90_000);
+        .unwrap_or(120_000);
     let workspace_dir = req
         .get("workspaceDir")
         .and_then(|v| v.as_str())
@@ -343,7 +374,155 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
     let spill_threshold = hub.settings.lock().await.spill_threshold_chars;
     let started = std::time::Instant::now();
 
-    let outcome: Result<(Value, String), String> = match action {
+    let ipc_outcome = match action {
+        "batch" | "batch_read" => {
+            let raw_input_res: Result<Value, String> = match parsed_raw {
+                Some(res) => res,
+                None => {
+                    let st = server.trim();
+                    if st.starts_with('[') || st.starts_with('{') {
+                        serde_json::from_str::<Value>(st)
+                            .map_err(|e| format!("Invalid batch JSON specification: {}", e))
+                    } else {
+                        Ok(fallback_arguments)
+                    }
+                }
+            };
+            match raw_input_res {
+                Ok(batch_val) => {
+                    execute_batch_ipc(
+                        hub,
+                        batch_val,
+                        action == "batch_read",
+                        flag_parallel,
+                        flag_continue_on_error,
+                        timeout_ms,
+                        &spill_dir,
+                        spill_threshold,
+                    )
+                    .await
+                }
+                Err(e) => IpcOutcome::err(e),
+            }
+        }
+        "call" => {
+            let call_args = match parsed_raw {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    write_ipc_response(sandbox_home, &req_id, duration_ms, IpcOutcome::err(e));
+                    return;
+                }
+                None => fallback_arguments,
+            };
+            match hub
+                .invoke_tool(
+                    "gemini-ipc",
+                    server,
+                    tool,
+                    call_args,
+                    timeout_ms,
+                    Some(&spill_dir),
+                    spill_threshold,
+                )
+                .await
+            {
+                Ok((raw_val, display, _spilled)) => IpcOutcome::ok(raw_val, display),
+                Err(e) => IpcOutcome::err(e),
+            }
+        }
+        "reload" => {
+            hub.reload_from_disk().await;
+            IpcOutcome::ok(
+                json!({ "reloaded": true }),
+                "Reloaded Gemini Sidecar config".to_string(),
+            )
+        }
+        other => match execute_non_batch_action(hub, other, server, tool).await {
+            Ok((val, text)) => IpcOutcome::ok(val, text),
+            Err(e) => IpcOutcome::err(e),
+        },
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    write_ipc_response(sandbox_home, &req_id, duration_ms, ipc_outcome);
+
+    if matches!(
+        action,
+        "call" | "batch" | "batch_read" | "restart" | "reload" | "brief"
+    ) {
+        hub.emit_state_changed();
+    }
+}
+
+const MAX_BATCH_STEPS: usize = 32;
+const MAX_BATCH_CONCURRENCY: usize = 8;
+
+struct IpcOutcome {
+    ok: bool,
+    result: Value,
+    display_text: String,
+    error: Option<String>,
+}
+
+impl IpcOutcome {
+    fn ok(result: Value, display_text: String) -> Self {
+        Self {
+            ok: true,
+            result,
+            display_text,
+            error: None,
+        }
+    }
+
+    fn err(err_msg: String) -> Self {
+        Self {
+            ok: false,
+            result: Value::Null,
+            display_text: format!("ERROR: {}", err_msg),
+            error: Some(err_msg),
+        }
+    }
+}
+
+fn write_ipc_response(sandbox_home: &Path, req_id: &str, duration_ms: u64, outcome: IpcOutcome) {
+    let resp_payload = if outcome.ok {
+        json!({
+            "ok": true,
+            "id": req_id,
+            "durationMs": duration_ms,
+            "displayText": outcome.display_text,
+            "result": outcome.result
+        })
+    } else {
+        json!({
+            "ok": false,
+            "id": req_id,
+            "durationMs": duration_ms,
+            "displayText": outcome.display_text,
+            "error": outcome.error.unwrap_or_else(|| outcome.display_text.clone()),
+            "result": outcome.result
+        })
+    };
+
+    let resp_dir = sandbox_home.join("sidecar").join("responses");
+    let _ = fs::create_dir_all(&resp_dir);
+    let tmp_resp = resp_dir.join(format!("{}.tmp", req_id));
+    let final_resp = resp_dir.join(format!("{}.json", req_id));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&resp_payload) {
+        if fs::write(&tmp_resp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp_resp, &final_resp);
+        }
+    }
+}
+
+async fn execute_non_batch_action(
+    hub: &Arc<SidecarHub>,
+    action: &str,
+    server: &str,
+    tool: &str,
+) -> Result<(Value, String), String> {
+    match action {
         "brief" => {
             let text = hub.build_brief_markdown().await;
             Ok((json!({ "brief": text }), text))
@@ -402,55 +581,746 @@ async fn process_single_ipc_file(hub: &Arc<SidecarHub>, sandbox_home: &Path, req
             }
             Err(e) => Err(e),
         },
-        "reload" => {
-            hub.reload_from_disk().await;
-            Ok((json!({ "reloaded": true }), "Reloaded Gemini Sidecar config".to_string()))
-        }
-        "call" => {
-            match hub
-                .invoke_tool("gemini-ipc", server, tool, arguments, timeout_ms, Some(&spill_dir), spill_threshold)
-                .await
-            {
-                Ok((raw_val, display, _spilled)) => Ok((raw_val, display)),
-                Err(e) => Err(e),
-            }
-        }
         other => Err(format!(
-            "Unsupported action '{}'. Supported: brief, status, logs, tools, schema, call, restart, reload",
+            "Unsupported action '{}'. Supported: brief, status, logs, tools, schema, call, batch, batch_read, restart, reload",
             other
         )),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchStepSpec {
+    pub index: usize,
+    pub id: String,
+    pub action: String,
+    pub server: String,
+    pub tool: String,
+    pub arguments: Value,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchRequestSpec {
+    pub parallel: bool,
+    pub stop_on_error: bool,
+    pub read_only: bool,
+    pub steps: Vec<BatchStepSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct BatchStepOutcome {
+    index: usize,
+    id: String,
+    label: String,
+    status: &'static str,
+    ok: bool,
+    skipped: bool,
+    duration_ms: u64,
+    display_text: String,
+    result: Value,
+    error: Option<String>,
+}
+
+pub(crate) fn parse_batch_request(
+    input: &Value,
+    force_readonly: bool,
+    flag_parallel: bool,
+    flag_continue_on_error: bool,
+    default_timeout_ms: u64,
+) -> Result<BatchRequestSpec, String> {
+    let (steps_arr, mut parallel, explicit_parallel, stop_on_error, read_only) = match input {
+        Value::Array(arr) => {
+            let ro = force_readonly;
+            let explicit_p = flag_parallel;
+            let p = if flag_parallel { true } else { ro };
+            let stop = !flag_continue_on_error;
+            (arr, p, explicit_p, stop, ro)
+        }
+        Value::Object(map) => {
+            let arr = map
+                .get("steps")
+                .or_else(|| map.get("calls"))
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    "Batch JSON object must include a 'steps' array (or pass a JSON array '[...]' directly)".to_string()
+                })?;
+            let ro = force_readonly
+                || map
+                    .get("readOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let json_parallel = map.get("parallel").and_then(|v| v.as_bool());
+            let explicit_p = flag_parallel || json_parallel.is_some();
+            let p = if flag_parallel {
+                true
+            } else {
+                json_parallel.unwrap_or(ro)
+            };
+            let json_stop = map.get("stopOnError").and_then(|v| v.as_bool());
+            let stop = if flag_continue_on_error {
+                false
+            } else {
+                json_stop.unwrap_or(true)
+            };
+            (arr, p, explicit_p, stop, ro)
+        }
+        _ => {
+            return Err(
+                "Batch specification must be a JSON array '[...]' or an object '{ \"steps\": [...] }'"
+                    .to_string(),
+            )
+        }
     };
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let resp_payload = match outcome {
-        Ok((result_val, display_text)) => json!({
-            "ok": true,
-            "id": req_id,
-            "durationMs": duration_ms,
-            "displayText": display_text,
-            "result": result_val
-        }),
-        Err(err_msg) => json!({
-            "ok": false,
-            "id": req_id,
-            "durationMs": duration_ms,
-            "displayText": format!("ERROR: {}", err_msg),
-            "error": err_msg
-        }),
-    };
+    if steps_arr.is_empty() {
+        return Err("Batch 'steps' array cannot be empty".to_string());
+    }
+    if steps_arr.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "Batch contains {} steps, exceeding maximum of {} steps",
+            steps_arr.len(),
+            MAX_BATCH_STEPS
+        ));
+    }
 
-    let resp_dir = sandbox_home.join("sidecar").join("responses");
-    let _ = fs::create_dir_all(&resp_dir);
-    let tmp_resp = resp_dir.join(format!("{}.tmp", req_id));
-    let final_resp = resp_dir.join(format!("{}.json", req_id));
-    if let Ok(bytes) = serde_json::to_vec_pretty(&resp_payload) {
-        if fs::write(&tmp_resp, &bytes).is_ok() {
-            let _ = fs::rename(&tmp_resp, &final_resp);
+    let mut steps = Vec::with_capacity(steps_arr.len());
+    let mut any_template = false;
+
+    for (idx, item) in steps_arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("Batch step {} must be a JSON object", idx + 1))?;
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("step_{}", idx + 1));
+        let action = obj
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("call")
+            .to_string();
+
+        if matches!(action.as_str(), "batch" | "batch_read" | "reload") {
+            return Err(format!(
+                "Batch step '{}' cannot invoke nested '{}'",
+                id, action
+            ));
+        }
+        if !matches!(
+            action.as_str(),
+            "call" | "schema" | "tools" | "status" | "logs" | "brief" | "restart"
+        ) {
+            return Err(format!(
+                "Batch step '{}' has unsupported action '{}'",
+                id, action
+            ));
+        }
+
+        let server = obj
+            .get("server")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut tool = obj
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if action == "logs" && tool.is_empty() {
+            if let Some(lim) = obj.get("limit").and_then(|v| v.as_u64()) {
+                tool = lim.to_string();
+            }
+        }
+
+        if matches!(action.as_str(), "call" | "schema") && (server.is_empty() || tool.is_empty()) {
+            return Err(format!(
+                "Batch step '{}' (action '{}') requires non-empty 'server' and 'tool'",
+                id, action
+            ));
+        }
+        if matches!(action.as_str(), "tools" | "restart") && server.is_empty() {
+            return Err(format!(
+                "Batch step '{}' (action '{}') requires non-empty 'server'",
+                id, action
+            ));
+        }
+
+        let arguments = obj
+            .get("arguments")
+            .or_else(|| obj.get("args"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if value_contains_template(&arguments) {
+            any_template = true;
+        }
+
+        let timeout_ms = obj
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .or_else(|| obj.get("timeoutSec").and_then(|v| v.as_u64()).map(|s| s * 1000))
+            .unwrap_or(default_timeout_ms);
+
+        let spec = BatchStepSpec {
+            index: idx,
+            id,
+            action,
+            server,
+            tool,
+            arguments,
+            timeout_ms,
+        };
+        if read_only {
+            validate_readonly_step(&spec)?;
+        }
+        steps.push(spec);
+    }
+
+    if any_template && parallel {
+        if explicit_parallel {
+            return Err(
+                "Batch steps using '{{...}}' template interpolation cannot run with parallel=true (use sequential mode)"
+                    .to_string(),
+            );
+        }
+        parallel = false;
+    }
+
+    Ok(BatchRequestSpec {
+        parallel,
+        stop_on_error,
+        read_only,
+        steps,
+    })
+}
+
+pub(crate) fn validate_readonly_step(step: &BatchStepSpec) -> Result<(), String> {
+    match step.action.as_str() {
+        "brief" | "status" | "logs" | "tools" | "schema" => Ok(()),
+        "restart" => Err(format!(
+            "batch_read rejects mutating action 'restart' in step '{}' (use 'batch' instead)",
+            step.id
+        )),
+        "call" => match step.server.as_str() {
+            "core-git" => {
+                let git_act = step
+                    .arguments
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let create_branch = step
+                    .arguments
+                    .get("create")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let target_branch = step
+                    .arguments
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let allowed = matches!(git_act, "status" | "diff" | "log")
+                    || (git_act == "branch" && !create_branch && target_branch.is_empty());
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "batch_read rejects mutating core-git action '{}' in step '{}' (only status, diff, log, and branch listing are allowed; use 'batch' instead)",
+                        git_act, step.id
+                    ))
+                }
+            }
+            "core-devserver" => {
+                if matches!(step.tool.as_str(), "dev_list" | "dev_logs") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "batch_read rejects core-devserver '{}' in step '{}' (only dev_list and dev_logs are allowed; use 'batch' instead)",
+                        step.tool, step.id
+                    ))
+                }
+            }
+            "core-net" => {
+                let method = step
+                    .arguments
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let allowed = step.tool == "inspect_remote_images"
+                    || (step.tool == "http_fetch" && matches!(method.as_str(), "GET" | "HEAD"));
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "batch_read rejects file-writing or non-GET core-net tool '{}' in step '{}' (use 'batch' instead)",
+                        step.tool, step.id
+                    ))
+                }
+            }
+            "core-window" => {
+                if step.tool == "list_windows" {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "batch_read rejects core-window '{}' in step '{}' (only list_windows is allowed in batch_read; use 'batch' for capture_window or window_input_seq)",
+                        step.tool, step.id
+                    ))
+                }
+            }
+            _ => {
+                let lower = step.tool.to_ascii_lowercase();
+                const MUTATING_TOKENS: &[&str] = &[
+                    "delete", "remove", "drop", "write", "update", "patch", "kill",
+                    "terminate", "destroy", "reset", "upload", "publish", "deploy",
+                ];
+                if MUTATING_TOKENS.iter().any(|tok| lower.contains(tok)) {
+                    Err(format!(
+                        "batch_read rejects potentially mutating external tool '{}/{}' in step '{}' (use 'batch' instead)",
+                        step.server, step.tool, step.id
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        },
+        other => Err(format!(
+            "batch_read does not allow action '{}' in step '{}'",
+            other, step.id
+        )),
+    }
+}
+
+fn value_contains_template(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("{{") && s.contains("}}"),
+        Value::Array(arr) => arr.iter().any(value_contains_template),
+        Value::Object(map) => map.values().any(value_contains_template),
+        _ => false,
+    }
+}
+
+pub(crate) fn extract_step_structured_value(raw_val: &Value, display_text: &str) -> Value {
+    if let Some(sc) = raw_val.get("structuredContent") {
+        if sc.is_object() || sc.is_array() {
+            return sc.clone();
+        }
+    }
+    if let Some(content_arr) = raw_val.get("content").and_then(|v| v.as_array()) {
+        for item in content_arr {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                let trimmed = text.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && serde_json::from_str::<Value>(trimmed).is_ok()
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                        return parsed;
+                    }
+                }
+                if let Some(fenced) = extract_fenced_json(trimmed) {
+                    return fenced;
+                }
+            }
+        }
+        return json!({
+            "text": display_text,
+            "raw": raw_val
+        });
+    }
+    if raw_val.is_object() || raw_val.is_array() {
+        return raw_val.clone();
+    }
+    let trimmed = display_text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return parsed;
+        }
+    }
+    json!({ "text": display_text, "value": raw_val })
+}
+
+fn extract_fenced_json(text: &str) -> Option<Value> {
+    let start_idx = text.find("```json")?;
+    let after_fence = &text[start_idx + 7..];
+    let end_idx = after_fence.find("```")?;
+    let candidate = after_fence[..end_idx].trim();
+    serde_json::from_str::<Value>(candidate).ok()
+}
+
+fn resolve_context_path<'a>(ctx: &'a HashMap<String, Value>, raw_expr: &str) -> Option<&'a Value> {
+    let expr = raw_expr.trim();
+    let normalized = expr.strip_prefix("steps.").unwrap_or(expr);
+    let mut parts = normalized.split('.');
+    let root_key = parts.next()?.trim();
+    let mut current = ctx.get(root_key)?;
+
+    for seg in parts {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        match current {
+            Value::Object(map) => {
+                current = map.get(seg)?;
+            }
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                current = arr.get(idx)?;
+            }
+            _ => return None,
         }
     }
 
-    if matches!(action, "call" | "restart" | "reload" | "brief") {
-        hub.emit_state_changed();
+    match current {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        other => Some(other),
+    }
+}
+
+pub(crate) fn interpolate_step_value(
+    val: &mut Value,
+    ctx: &HashMap<String, Value>,
+) -> Result<(), String> {
+    match val {
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                interpolate_step_value(item, ctx)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                interpolate_step_value(v, ctx)?;
+            }
+            Ok(())
+        }
+        Value::String(s) => {
+            if !s.contains("{{") {
+                return Ok(());
+            }
+            let trimmed = s.trim();
+            if trimmed.starts_with("{{")
+                && trimmed.ends_with("}}")
+                && !trimmed[2..trimmed.len() - 2].contains("{{")
+                && !trimmed[2..trimmed.len() - 2].contains("}}")
+            {
+                let expr = trimmed[2..trimmed.len() - 2].trim();
+                let resolved = resolve_context_path(ctx, expr).ok_or_else(|| {
+                    format!(
+                        "Unresolved template '{{{{{}}}}}' (referenced step output is missing, null, or empty)",
+                        expr
+                    )
+                })?;
+                *val = resolved.clone();
+                return Ok(());
+            }
+
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(open_pos) = rest.find("{{") {
+                out.push_str(&rest[..open_pos]);
+                let after_open = &rest[open_pos + 2..];
+                let close_pos = after_open.find("}}").ok_or_else(|| {
+                    format!("Unclosed '{{{{' template in argument '{}'", s)
+                })?;
+                let expr = after_open[..close_pos].trim();
+                let resolved = resolve_context_path(ctx, expr).ok_or_else(|| {
+                    format!(
+                        "Unresolved template '{{{{{}}}}}' (referenced step output is missing, null, or empty)",
+                        expr
+                    )
+                })?;
+                match resolved {
+                    Value::String(str_val) => out.push_str(str_val),
+                    Value::Number(num) => out.push_str(&num.to_string()),
+                    Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    complex => {
+                        out.push_str(&serde_json::to_string(complex).unwrap_or_default());
+                    }
+                }
+                rest = &after_open[close_pos + 2..];
+            }
+            out.push_str(rest);
+            *s = out;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn step_display_label(step: &BatchStepSpec) -> String {
+    match step.action.as_str() {
+        "call" => format!("{}/{}", step.server, step.tool),
+        "schema" => format!("schema {}/{}", step.server, step.tool),
+        "tools" => format!("tools {}", step.server),
+        "logs" if !step.server.is_empty() => format!("logs {}", step.server),
+        other => other.to_string(),
+    }
+}
+
+async fn execute_single_batch_step(
+    hub: &Arc<SidecarHub>,
+    step: &BatchStepSpec,
+    spill_dir: &Path,
+    spill_threshold: usize,
+) -> BatchStepOutcome {
+    let label = step_display_label(step);
+    let started = std::time::Instant::now();
+    let res: Result<(Value, String), String> = if step.action == "call" {
+        match hub
+            .invoke_tool(
+                "gemini-batch",
+                &step.server,
+                &step.tool,
+                step.arguments.clone(),
+                step.timeout_ms,
+                Some(spill_dir),
+                spill_threshold,
+            )
+            .await
+        {
+            Ok((raw_val, display, _spilled)) => Ok((raw_val, display)),
+            Err(e) => Err(e),
+        }
+    } else {
+        execute_non_batch_action(hub, &step.action, &step.server, &step.tool).await
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    match res {
+        Ok((val, display)) => BatchStepOutcome {
+            index: step.index,
+            id: step.id.clone(),
+            label,
+            status: "ok",
+            ok: true,
+            skipped: false,
+            duration_ms,
+            display_text: display,
+            result: val,
+            error: None,
+        },
+        Err(err) => BatchStepOutcome {
+            index: step.index,
+            id: step.id.clone(),
+            label,
+            status: "error",
+            ok: false,
+            skipped: false,
+            duration_ms,
+            display_text: err.clone(),
+            result: Value::Null,
+            error: Some(err),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_batch_ipc(
+    hub: &Arc<SidecarHub>,
+    batch_val: Value,
+    force_readonly: bool,
+    flag_parallel: bool,
+    flag_continue_on_error: bool,
+    default_timeout_ms: u64,
+    spill_dir: &Path,
+    spill_threshold: usize,
+) -> IpcOutcome {
+    let spec = match parse_batch_request(
+        &batch_val,
+        force_readonly,
+        flag_parallel,
+        flag_continue_on_error,
+        default_timeout_ms,
+    ) {
+        Ok(s) => s,
+        Err(e) => return IpcOutcome::err(e),
+    };
+
+    let batch_started = std::time::Instant::now();
+    let total = spec.steps.len();
+    let mut outcomes: Vec<BatchStepOutcome> = Vec::with_capacity(total);
+
+    if spec.parallel {
+        let sem = Arc::new(Semaphore::new(MAX_BATCH_CONCURRENCY));
+        let mut handles = Vec::with_capacity(total);
+        for step in spec.steps.clone() {
+            let sem_c = Arc::clone(&sem);
+            let hub_c = Arc::clone(hub);
+            let spill_c = spill_dir.to_path_buf();
+            handles.push((step.clone(), tokio::spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                execute_single_batch_step(&hub_c, &step, &spill_c, spill_threshold).await
+            })));
+        }
+        for (step, handle) in handles {
+            match handle.await {
+                Ok(out) => outcomes.push(out),
+                Err(join_err) => {
+                    let msg = format!("Batch task panicked: {}", join_err);
+                    outcomes.push(BatchStepOutcome {
+                        index: step.index,
+                        id: step.id.clone(),
+                        label: step_display_label(&step),
+                        status: "error",
+                        ok: false,
+                        skipped: false,
+                        duration_ms: 0,
+                        display_text: msg.clone(),
+                        result: Value::Null,
+                        error: Some(msg),
+                    });
+                }
+            }
+        }
+    } else {
+        let mut ctx: HashMap<String, Value> = HashMap::new();
+        let mut halted = false;
+        for mut step in spec.steps.clone() {
+            let label = step_display_label(&step);
+            if halted {
+                outcomes.push(BatchStepOutcome {
+                    index: step.index,
+                    id: step.id.clone(),
+                    label,
+                    status: "skipped",
+                    ok: false,
+                    skipped: true,
+                    duration_ms: 0,
+                    display_text: "Skipped due to previous step error (stopOnError=true)".to_string(),
+                    result: Value::Null,
+                    error: None,
+                });
+                continue;
+            }
+
+            if let Err(interp_err) = interpolate_step_value(&mut step.arguments, &ctx) {
+                let err_msg = format!("Step '{}' template error: {}", step.id, interp_err);
+                outcomes.push(BatchStepOutcome {
+                    index: step.index,
+                    id: step.id.clone(),
+                    label,
+                    status: "error",
+                    ok: false,
+                    skipped: false,
+                    duration_ms: 0,
+                    display_text: err_msg.clone(),
+                    result: Value::Null,
+                    error: Some(err_msg),
+                });
+                if spec.stop_on_error {
+                    halted = true;
+                }
+                continue;
+            }
+
+            let out = execute_single_batch_step(hub, &step, spill_dir, spill_threshold).await;
+            if out.ok {
+                let structured = extract_step_structured_value(&out.result, &out.display_text);
+                ctx.insert(step.index.to_string(), structured.clone());
+                ctx.insert(format!("step_{}", step.index + 1), structured.clone());
+                ctx.insert(step.id.clone(), structured.clone());
+                ctx.insert("prev".to_string(), structured);
+            } else if spec.stop_on_error {
+                halted = true;
+            }
+            outcomes.push(out);
+        }
+    }
+
+    let total_ms = batch_started.elapsed().as_millis() as u64;
+    let succeeded = outcomes.iter().filter(|o| o.ok).count();
+    let skipped = outcomes.iter().filter(|o| o.skipped).count();
+    let failed = total.saturating_sub(succeeded + skipped);
+    let all_ok = failed == 0;
+    let mode_tag = match (spec.read_only, spec.parallel) {
+        (true, true) => "batch_read·parallel",
+        (true, false) => "batch_read·sequential",
+        (false, true) => "parallel",
+        (false, false) => "sequential",
+    };
+
+    let mut display_lines = Vec::with_capacity(total * 3 + 2);
+    if all_ok {
+        display_lines.push(format!(
+            "[Batch OK: {}/{} succeeded | {} | {}ms]",
+            succeeded, total, mode_tag, total_ms
+        ));
+    } else {
+        display_lines.push(format!(
+            "[Batch FAILED: {} succeeded, {} failed, {} skipped | {} | {}ms]",
+            succeeded, failed, skipped, mode_tag, total_ms
+        ));
+    }
+
+    let mut steps_json = Vec::with_capacity(total);
+    for out in &outcomes {
+        display_lines.push(String::new());
+        let state_badge = if out.ok {
+            format!("OK, {}ms", out.duration_ms)
+        } else if out.skipped {
+            "SKIPPED".to_string()
+        } else {
+            format!("ERROR, {}ms", out.duration_ms)
+        };
+        display_lines.push(format!(
+            "=== [{}/{}] {}: {} ({}) ===",
+            out.index + 1,
+            total,
+            out.id,
+            out.label,
+            state_badge
+        ));
+        display_lines.push(out.display_text.clone());
+
+        steps_json.push(json!({
+            "index": out.index,
+            "id": out.id,
+            "target": out.label,
+            "status": out.status,
+            "ok": out.ok,
+            "skipped": out.skipped,
+            "durationMs": out.duration_ms,
+            "displayText": out.display_text,
+            "result": out.result,
+            "error": out.error
+        }));
+    }
+
+    let display_text = display_lines.join("\n");
+    let result_json = json!({
+        "ok": all_ok,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+        "parallel": spec.parallel,
+        "readOnly": spec.read_only,
+        "durationMs": total_ms,
+        "steps": steps_json
+    });
+
+    if all_ok {
+        IpcOutcome::ok(result_json, display_text)
+    } else {
+        IpcOutcome {
+            ok: false,
+            result: result_json,
+            display_text: display_text.clone(),
+            error: Some(format!(
+                "Batch failed ({} succeeded, {} failed, {} skipped)",
+                succeeded, failed, skipped
+            )),
+        }
     }
 }
 
@@ -698,14 +1568,40 @@ Use Gemini Sidecar whenever calling local MCP tools, running host Git/Cargo/Node
 2. **Two-Step Dynamic Discovery** (never hardcode server lists; query live active tools):
    - Run `& "$env:HOME\sidecar\gsc.ps1" brief` once per session to see all enabled Built-in & External MCP servers and tool names (<2 KB).
    - Inspect an unfamiliar tool's JSON schema on demand via `& "$env:HOME\sidecar\gsc.ps1" schema <server> <tool>`.
-3. **Invoke Tools**:
-   ```powershell
-   [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-   $argsJson = @'
-   { "projectDir": "D:/workspace/my-app", "action": "status" }
-   '@
-   & "$env:HOME\sidecar\gsc.ps1" call core-git git_sync $argsJson
-   ```
+3. **Invoke Single or Batched Tools** (prefer `batch_read` / `batch` whenever running >=2 lookups or chained steps to eliminate extra PowerShell roundtrips):
+   - **Single call**:
+     ```powershell
+     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+     $argsJson = @'
+     { "projectDir": "D:/workspace/my-app", "action": "status" }
+     '@
+     & "$env:HOME\sidecar\gsc.ps1" call core-git git_sync $argsJson
+     ```
+   - **Concurrent read-only batch (`batch_read`)** — executes multiple schemas, logs, Git status/diff, DevServer logs, or read-only MCP queries concurrently in one IPC call:
+     ```powershell
+     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+     $batchJson = @'
+     [
+       { "action": "schema", "server": "dd-playwright", "tool": "browser_navigate" },
+       { "server": "core-git", "tool": "git_sync", "arguments": { "projectDir": "D:/workspace/my-app", "action": "status" } },
+       { "server": "core-devserver", "tool": "dev_list" }
+     ]
+     '@
+     & "$env:HOME\sidecar\gsc.ps1" batch_read $batchJson
+     ```
+   - **Sequential / chained batch (`batch`)** — runs steps in order (`stopOnError: true` by default; pass `-Parallel` or `"parallel": true` for concurrent writes/tasks) and supports `{{<stepId>.<field>}}` / `{{prev.<field>}}` output interpolation:
+     ```powershell
+     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+     $chainJson = @'
+     {
+       "steps": [
+         { "id": "ws", "server": "dd-playwright", "tool": "browser_workspace_create" },
+         { "id": "sess", "server": "dd-playwright", "tool": "browser_session_create", "arguments": { "workspaceToken": "{{ws.workspaceToken}}" } }
+       ]
+     }
+     '@
+     & "$env:HOME\sidecar\gsc.ps1" batch $chainJson
+     ```
    For large payloads, write JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
 4. **Multimodal & Large Outputs**: Images (`image/*`) and large text outputs (`>32 KB`) are automatically saved to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\` and their exact file paths are printed so you can inspect them directly.
 5. **Cloud-to-Local Binary & Image Asset Transfer (`core-net / pull_drive_file`)**: When delivering Cloud-generated images (`image_gen`) or binary files (`.zip`, `.xlsx`, `.pptx`, `.pdf`) to local Windows folders, upload privately to Google Drive (`_gemini_staging` folder — NEVER open public sharing via `drive-share`!), then pull directly to local disk via `& "$env:HOME\sidecar\gsc.ps1" call core-net pull_drive_file '{"fileId":"<id>","destPath":"D:/...","extractZip":false,"deleteAfterPull":true}'` (or pass batch `"fileIds":["<id1>","<id2>"],"destDir":"D:/..."` for concurrent multi-file pulls; Sidecar probes Direct connection first with automatic proxy fallback and deletes temporary Drive files after verification).
@@ -742,5 +1638,80 @@ mod tests {
         assert!(!sample.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_batch_request_array_and_readonly_defaults() {
+        let arr = json!([
+            { "action": "schema", "server": "core-git", "tool": "git_sync" },
+            { "server": "core-devserver", "tool": "dev_list" },
+            { "server": "core-git", "tool": "git_sync", "arguments": { "projectDir": "D:/repo", "action": "status" } }
+        ]);
+
+        // batch_read defaults to parallel=true, read_only=true, stop_on_error=true
+        let ro_spec = parse_batch_request(&arr, true, false, false, 60_000).unwrap();
+        assert!(ro_spec.parallel);
+        assert!(ro_spec.read_only);
+        assert!(ro_spec.stop_on_error);
+        assert_eq!(ro_spec.steps.len(), 3);
+        assert_eq!(ro_spec.steps[1].action, "call");
+
+        // regular batch defaults to sequential (parallel=false) unless requested
+        let seq_spec = parse_batch_request(&arr, false, false, false, 60_000).unwrap();
+        assert!(!seq_spec.parallel);
+        assert!(!seq_spec.read_only);
+    }
+
+    #[test]
+    fn test_validate_readonly_step_blocks_mutations() {
+        let bad_git = json!([
+            { "server": "core-git", "tool": "git_sync", "arguments": { "projectDir": "D:/repo", "action": "push" } }
+        ]);
+        assert!(parse_batch_request(&bad_git, true, false, false, 60_000).is_err());
+
+        let bad_task = json!([
+            { "server": "core-devserver", "tool": "run_task", "arguments": { "projectDir": "D:/repo", "command": "pnpm" } }
+        ]);
+        assert!(parse_batch_request(&bad_task, true, false, false, 60_000).is_err());
+
+        let bad_nested = json!([
+            { "action": "batch", "steps": [] }
+        ]);
+        assert!(parse_batch_request(&bad_nested, false, false, false, 60_000).is_err());
+    }
+
+    #[test]
+    fn test_step_template_interpolation_and_fail_fast() {
+        let mcp_raw = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"workspaceToken\":\"ws_abc\",\"port\":5173,\"nested\":{\"sessionId\":\"123e4567-e89b-12d3-a456-426614174000\"}}"
+            }]
+        });
+        let extracted = extract_step_structured_value(&mcp_raw, "");
+        let mut ctx = HashMap::new();
+        ctx.insert("ws".to_string(), extracted.clone());
+        ctx.insert("0".to_string(), extracted.clone());
+        ctx.insert("prev".to_string(), extracted);
+
+        let mut args = json!({
+            "workspaceToken": "{{ws.workspaceToken}}",
+            "sessionId": "{{steps.0.nested.sessionId}}",
+            "portNum": "{{prev.port}}",
+            "endpoint": "localhost:{{ws.port}}/play"
+        });
+        interpolate_step_value(&mut args, &ctx).unwrap();
+        assert_eq!(args["workspaceToken"], json!("ws_abc"));
+        assert_eq!(
+            args["sessionId"],
+            json!("123e4567-e89b-12d3-a456-426614174000")
+        );
+        // Exact placeholder preserves numeric type!
+        assert_eq!(args["portNum"], json!(5173));
+        assert_eq!(args["endpoint"], json!("localhost:5173/play"));
+
+        // Missing or empty key must fail fast instead of passing empty string
+        let mut missing = json!({ "sessionId": "{{ws.nonexistent}}" });
+        assert!(interpolate_step_value(&mut missing, &ctx).is_err());
     }
 }

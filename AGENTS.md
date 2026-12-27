@@ -29,11 +29,13 @@ node scripts/generate-icons.mjs
 
 ### 核心模块职责
 - `src-tauri/src/win_job.rs`：RAII `WinJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）+ `taskkill /T /F`，确保退出或停止时整棵孙子进程树零残留。
+- `src-tauri/src/win_ui.rs`：第 4 个进程内模块 `core-window`（纯 Rust Win32 DWM `PrintWindow(PW_RENDERFULLCONTENT)` + 桌面裁剪回退，提供 `list_windows`、`capture_window` 定点窗口/游戏画布截图与可选坐标刻度网格，以及 `window_input_seq` 毫秒级 `SendInput` 硬件扫描码+虚拟键输入追帧序列、RAII 松键保护与真人动鼠标自动退让熔断）。
 - `src-tauri/src/builtins.rs`：3 个进程内模块——`core-net`（纯 Rust `reqwest` + `rustls`，**直连优先 2.5s 握手探测 + 10 分钟主机级不可达缓存 + 自动回退本地 `SOCKS5h/HTTP` 代理**，含 `pull_drive_file` 私有云盘拉取/解压/阅后即焚、远程下载与图片尺寸探测）、`core-git`（调度宿主机 `git.exe` 以复用 SSH 密钥、凭据管理器与 Git 钩子，拦截 `--force`）、`core-devserver`（常驻开发服托管与一次性 `run_task` 执行器）。
+- `src-tauri/src/redact.rs`：零外部依赖高置信度输出密钥脱敏引擎（拦截 PEM 私钥块、URL 内嵌账密、Bearer/JWT、主流厂商固定前缀 Token 及明确机密键值并保留 4 位指纹，跳过 `image/*` Base64 二进制块与 `workspaceToken`/`sessionId` 等业务句柄）。
 - `src-tauri/src/gdrive.rs`：本地回环 Google Drive OAuth 2.0 授权（`%LOCALAPPDATA%\GeminiSidecar\gdrive_auth.json` 持久化与 `refresh_token` 自动续期），支持按私有 `fileId` 直拉文件、自动解压 `.zip` 并在校验落盘后自动删除云盘临时中转文件（无需开放公开外链）。
 - `src-tauri/src/mcp_client.rs`：外部 `stdio` 与 `streamable-http` MCP 连接池（支持单服务独立代理开关、`stderr` 尾部捕获、超时 `notifications/cancelled`）。
 - `src-tauri/src/config.rs`：`%LOCALAPPDATA%\GeminiSidecar` 原子配置读写（含 `.bak` 快照）、宿主机工具链自动探测、Antigravity / Cursor / Claude Desktop 配置一键扫描导入。
-- `src-tauri/src/bridge.rs`：沙箱目录探测、`gsc.ps1` 注入、退避式无锁 IPC 循环、动态 Skill 初始化提示词生成。
+- `src-tauri/src/bridge.rs`：沙箱目录探测、`gsc.ps1` 注入、单次 `batch` / `batch_read` 批量与跨步模板插值引擎、退避式无锁 IPC 循环、动态 Skill 初始化提示词生成。
 - `src-tauri/src/lib.rs`：Tauri 状态中枢、系统托盘菜单、窗口/托盘图标运行时注入、复用本地代理的 `tauri-plugin-updater` 更新检测与先停机清锁后升级逻辑。
 - `src/App.vue` & `src/style.css`：Vue 3 单页控制台与 Material You 双主题样式 Token。
 
@@ -50,21 +52,17 @@ node scripts/generate-icons.mjs
    - `run_task` 必须保留基于 `effective_path` 的 Windows `PATHEXT`（`.exe/.cmd/.bat/.com`）解析、注入 `npm_config_yes=true` 与 `Stdio::null()`（防止 `npx` 发版脚本卡死）、从 `bypass_domains` 同步生成 `NO_PROXY`、超时保留已流式输出的 `stdout/stderr`，以及自动清理沙箱遗留的空 `PowerShell\ModuleAnalysisCache` 目录。
 5. **私钥安全红线**：签名私钥仅存放在宿主机 `~/.tauri/gemini-sidecar.key` 与 GitHub Actions Secret，**严禁**写入仓库或输出到日志。
 
-## 4. 当前进度（截至 v0.1.9）
+## 4. 当前进度（截至 v0.2.0）
 
-- [x] Tauri v2 + Rust + Vue 3 核心架构、3 大内置引擎（`core-git` / `core-devserver` / `core-net`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
+- [x] Tauri v2 + Rust + Vue 3 核心架构、4 大内置引擎（`core-git` / `core-devserver` / `core-net` / `core-window`）、外部 `stdio` & `HTTP` MCP 连接池与主流客户端配置一键导入。
 - [x] Windows `PATHEXT` 全局 `.cmd` 解析、`npx` 非交互发版加固、`NO_PROXY` 自动同步、流式超时输出保留与 Rust 单元测试。
 - [x] `gsc.ps1` 自动注入与 `@gemini-sidecar` 云端 Skill 实机闭环验证（零弹窗驱动 Git、构建与外部 `dd-playwright` / `dingtalk-docs`）。
 - [x] Material You 明暗双主题重构、低文字密度减法改版（移除左下角冗余代理胶囊，新增底部 `如何开始` 引导页签）、`ⓘ` 只读工具方法说明弹窗、Google Gemini 四色互补镂空圆形图标。
-- [x] 接入 `tauri-plugin-updater` 端内自动更新（开启代理时优先走本地代理检测与下载安装包，不通再回退直连）、`.github/workflows/release.yml` 自动打包签名流水线（已发布 `v0.1.0` ~ `v0.1.5`）。
+- [x] 接入 `tauri-plugin-updater` 端内自动更新（开启代理时优先走本地代理检测与下载安装包，不通再回退直连）、`.github/workflows/release.yml` 自动打包签名流水线。
 - [x] 新增 `core-net / pull_drive_file` 私有 Google Drive 中转直拉（直连优先探测 + 失败自动回退本地代理 + 单文件/并发批量 `fileIds`/`items` + ZIP 自动解压 + 落盘后自动清理云盘临时文件；配套带控制台直达跳转的 `?` 帮助说明弹窗）。
 - [x] `README.md` 已补充醒目的居中互补镂空 Logo、AI 开发声明与“未做安全审查/权限沙箱隔离”风险提示。
-- [x] `v0.1.2` 体验与健壮性全量打磨：Win32 命名互斥量单实例守护（二次启动自动唤醒托盘主窗）、Windows 注册表 `HKCU\...\Run` 开机静默自启（`--minimized`）、`stdio`/`HTTP` MCP 断连透明重连自愈、托盘隐藏零轮询 + Rust 事件推送刷新、7 天 TTL 临时落盘产物自动清理、`添加服务` 一键粘贴 `mcpServers` JSON 解析回填/批量导入、`驻留进程` `localhost:<port>` 胶囊一键浏览器打开、紧凑默认窗口尺寸（`960x640`，最小 `820x540`）。
-- [x] `v0.1.3` ~ `v0.1.5` 偏好设置信息架构重构与代理优先更新：移除顶栏全局「保存」按钮；拆出独立「常规启动」单列（一行一个）即时 `m3-switch` 开关卡片（仅保留 `开机静默自启` 与 `关闭驻留托盘` 拨动即存；`gsc.ps1` 固定在每次启动时自动同步最新脚本，并从界面隐藏低频 `大文本落盘` 控件）；「本地代理」默认折叠为单行（仅展示 `host:port` 胶囊、右侧「编辑」按钮与即时总开关，点击「编辑」展开表单、保存后自动收起）；客户端更新检测与安装包下载改为开启代理时优先走代理（180s 超时保障大包下载）、失败再回退直连，并在常驻超过 12 小时唤醒主窗口时自动静默复查更新。
-- [x] `v0.1.6` 定制 Windows NSIS 安装包专属图标（`src-tauri/icons/installer-icon.ico` & `installer-icon.png`，通过 `tauri.conf.json` 的 `bundle.windows.nsis.installerIcon` 接入）：替换为 2.5D 半开牛皮纸箱造型，内部自然嵌入互补镂空四色圆形 App Logo。
-- [x] `v0.1.7` 偏好设置细节优化：「版本更新」状态后补充本地持久化的等宽数字「上次检查 YYYY-MM-DD HH:mm:ss」时间戳（动态读取 `getVersion()`）；「常规启动」卡片改为单列一行一个全宽开关布局。
-- [x] `v0.1.8` `MCP 服务` 列表单行极简化：移除顶部「内置引擎」三张卡片下方的 `core-* · N` 副标题，并移除下方「外部服务」列表每一行的启动命令/地址副标题，全页保持单行垂直居中对齐且避免列表直接裸露长路径与令牌参数。
-- [x] `v0.1.9` 修复 `gsc.ps1`（`src-tauri/src/bridge.rs`）多步 PowerShell 脚本编排下的输出捕获与错误熔断问题：将 `[Console]::Out.WriteLine` 替换为标准管道流 `Write-Output`（修复 `$var = & gsc.ps1 ... | ConvertFrom-Json` 拿不到返回值变成 `$null` 导致后续步骤空参数报错的问题）；非 `-Raw` 模式下 `ok == false` 改为 `throw` 终止异常（第一步失败立即熔断父脚本，防止后续请求连环空跑刷屏）；并新增 `gsc.ps1 logs [server] [limit]` 调用记录查询子命令。
+- [x] `v0.1.2` ~ `v0.1.9` 体验与健壮性打磨：Win32 单实例唤醒、开机静默自启、MCP 断连自动重连、托盘隐藏零轮询 + 事件推送、7 天 TTL 产物清理、一键粘贴 JSON 批量导入、`localhost` 胶囊直开、半开纸箱内嵌 App Logo 专属 NSIS 安装包图标、单列「常规启动」开关、单行折叠「本地代理」、持久化「上次检查时间」、`MCP 服务` 单行极简化、`gsc.ps1` `Write-Output` 管道捕获与错误 `throw` 熔断及 `logs` 子命令。
+- [x] `v0.2.0` 三大核心能力升级：(1) **单次 IPC 批量与链式编排**（`gsc.ps1 batch_read` 8 路只读并发 + 原子写拦截，`gsc.ps1 batch` 顺序 `{{<stepId>.<field>}}` 强类型跨步插值与空值熔断，`argumentsRaw` 无损 JSON 透传）；(2) **零依赖高置信度输出密钥脱敏**（`redact.rs` 自动遮蔽 PEM 私钥块、URL 账密、Bearer/JWT、主流厂商前缀 Token 与机密字段并保留 4 位指纹，跳过 `image/*` Base64 与业务句柄）；(3) **新增第 4 个内置引擎 `core-window`（界面 `Window` 2x2 对称卡片）**，提供原生 Win32 DWM `list_windows`、`capture_window`（`PW_RENDERFULLCONTENT` 硬件加速窗口/Godot 画布定点截图 + 可选坐标刻度网格）与 `window_input_seq`（毫秒级 `SendInput` 扫描码+虚拟键输入追帧序列、中途截帧、RAII 松键保护与真人动鼠标自动退让熔断，14/14 单元测试全部通过）。
 
 ## 5. 下一步待办（按优先级排序）
 

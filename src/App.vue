@@ -124,7 +124,7 @@ const devLogLines = ref<string[]>([]);
 
 // Auto-updater state
 const LAST_UPDATE_CHECK_KEY = "gsc-last-update-check";
-const currentAppVersion = ref("0.1.9");
+const currentAppVersion = ref("0.2.0");
 const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
@@ -309,12 +309,14 @@ function coreShortTitle(name: string): string {
   if (name === "core-git") return "Git";
   if (name === "core-devserver") return "DevServer";
   if (name === "core-net") return "Net";
+  if (name === "core-window") return "Window";
   return name;
 }
 
 function coreHueClass(name: string): string {
   if (name === "core-git") return "hue-coral";
   if (name === "core-devserver") return "hue-emerald";
+  if (name === "core-window") return "hue-violet";
   return "hue-blue";
 }
 
@@ -1155,6 +1157,17 @@ function formatTime(iso: string): string {
                   >
                     <path
                       d="M20 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V6a2 2 0 00-2-2zm0 14H4V8h16v10zm-10-1h6v-2h-6v2zm-3.5-3.5L9.09 11 6.5 8.41 5.09 9.82 7.67 12.4 5.09 15l1.41 1.41 2.59-2.59z"
+                    />
+                  </svg>
+                  <svg
+                    v-else-if="b.name === 'core-window'"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                  >
+                    <path
+                      d="M19 4H5a2 2 0 00-2 2v12a2 2 0 002 2h14a2 2 0 002-2V6a2 2 0 00-2-2zm0 14H5V8h14v10zm-7-8a3 3 0 100 6 3 3 0 000-6z"
                     />
                   </svg>
                   <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -2596,8 +2609,8 @@ function formatTime(iso: string): string {
 /* Compact Built-in Core Tiles */
 .core-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
 }
 
 .core-tile {
