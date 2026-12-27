@@ -663,6 +663,42 @@ pub fn builtin_net_tools() -> Vec<McpToolSchema> {
                 ]
             }),
         },
+        McpToolSchema {
+            name: "push_drive_file".to_string(),
+            description: "Upload one or multiple local screenshots, images, or binary artifacts privately to Google Drive '_gemini_staging' folder (Direct-first with automatic proxy fallback and zero public link sharing) and return fileId for Cloud multimodal inspection.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "localPath": { "type": "string", "description": "Single local file path to upload privately to Google Drive staging folder" },
+                    "localPaths": { "type": "array", "items": { "type": "string" }, "description": "Batch local file paths uploaded concurrently into Google Drive staging folder" },
+                    "items": {
+                        "type": "array",
+                        "description": "Batch upload items with optional custom Drive filename",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "localPath": { "type": "string" },
+                                "filename": { "type": "string" }
+                            },
+                            "required": ["localPath"]
+                        }
+                    },
+                    "filename": { "type": "string", "description": "Optional target filename on Google Drive for single localPath upload (defaults to local basename)" },
+                    "folderName": { "type": "string", "description": "Private Google Drive staging folder name (default '_gemini_staging')" },
+                    "deleteLocal": { "type": "boolean", "description": "Delete local staging file after confirmed Drive upload succeeds (default false)" }
+                },
+                "usageNotes": [
+                    "Upload local screenshots or binary artifacts privately to '_gemini_staging' in Google Drive (never enable public link sharing), then download into the Cloud VM via drive:download_file_content for multimodal inspection via Cloud view_file.",
+                    "Chainable with core-window in a single gsc.ps1 batch call: step 1 capture_window (id='cap'), step 2 push_drive_file with localPath='{{cap.savedPath}}'.",
+                    "Google Drive OAuth binding is optional (check driveOAuth=bound|unbound in gsc.ps1 brief). On [DRIVE_OAUTH_NOT_BOUND], fall back to local Python checks or ask the user to attach savedPath, and mention once per session how to bind Google Drive in Gemini Sidecar -> Preferences -> Drive Relay."
+                ],
+                "examples": [
+                    { "localPath": "D:/tmp/capture.png" },
+                    { "localPath": "{{cap.savedPath}}", "filename": "viewport_check.png", "deleteLocal": false },
+                    { "localPaths": ["D:/tmp/frame_0.png", "D:/tmp/frame_1.png"] }
+                ]
+            }),
+        },
     ]
 }
 
@@ -1126,6 +1162,71 @@ pub async fn execute_builtin_net(
             )
             .await
         }
+        "push_drive_file" => {
+            let folder_name = args
+                .get("folderName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("_gemini_staging");
+            let delete_local = args
+                .get("deleteLocal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            if let Some(raw_items) = args.get("items").and_then(|v| v.as_array()) {
+                let batch: Vec<crate::gdrive::BatchDrivePushItem> = raw_items
+                    .iter()
+                    .filter_map(|it| {
+                        let lp = it.get("localPath")?.as_str()?.to_string();
+                        Some(crate::gdrive::BatchDrivePushItem {
+                            local_path: lp,
+                            filename: it
+                                .get("filename")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                        })
+                    })
+                    .collect();
+                return crate::gdrive::push_private_drive_batch(
+                    batch,
+                    folder_name,
+                    delete_local,
+                    &settings.proxy,
+                )
+                .await;
+            }
+
+            if let Some(raw_paths) = args.get("localPaths").and_then(|v| v.as_array()) {
+                let batch: Vec<crate::gdrive::BatchDrivePushItem> = raw_paths
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|lp| crate::gdrive::BatchDrivePushItem {
+                        local_path: lp.to_string(),
+                        filename: None,
+                    })
+                    .collect();
+                return crate::gdrive::push_private_drive_batch(
+                    batch,
+                    folder_name,
+                    delete_local,
+                    &settings.proxy,
+                )
+                .await;
+            }
+
+            let local_path = args
+                .get("localPath")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'localPath' (or batch 'localPaths' / 'items')")?;
+            let custom_filename = args.get("filename").and_then(|v| v.as_str());
+            crate::gdrive::push_private_drive_file(
+                local_path,
+                custom_filename,
+                folder_name,
+                delete_local,
+                &settings.proxy,
+            )
+            .await
+        }
         other => Err(format!("Unknown core-net tool '{}'", other)),
     }
 }
@@ -1392,13 +1493,36 @@ fn clear_host_direct_blocked(host: &str) {
     }
 }
 
-/// Direct-first smart HTTP engine: probes direct connection first (2.5s handshake timeout with
-/// 10-minute per-host reachability cache), and falls back automatically to local proxy on failure.
+/// Direct-first smart HTTP engine (UTF-8 string body wrapper).
 pub async fn fetch_bytes_with_smart_proxy(
     url: &str,
     method: &str,
     headers: &HashMap<String, String>,
     body: Option<String>,
+    proxy_cfg: &ProxySettings,
+    port_override: Option<u16>,
+    force_direct: bool,
+) -> Result<(Vec<u8>, u16, String, String), String> {
+    fetch_raw_with_smart_proxy(
+        url,
+        method,
+        headers,
+        body.map(|s| s.into_bytes()),
+        proxy_cfg,
+        port_override,
+        force_direct,
+    )
+    .await
+}
+
+/// Direct-first smart HTTP engine supporting raw binary request payloads (e.g. multipart uploads):
+/// probes direct connection first (2.5s handshake timeout with 10-minute per-host reachability cache),
+/// and falls back automatically to local proxy on failure.
+pub async fn fetch_raw_with_smart_proxy(
+    url: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    body: Option<Vec<u8>>,
     proxy_cfg: &ProxySettings,
     port_override: Option<u16>,
     force_direct: bool,

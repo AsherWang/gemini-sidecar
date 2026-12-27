@@ -1,4 +1,4 @@
-use crate::builtins::fetch_bytes_with_smart_proxy;
+use crate::builtins::{fetch_bytes_with_smart_proxy, fetch_raw_with_smart_proxy};
 use crate::config::app_data_dir;
 use crate::models::{GDriveAuthStatus, ProxySettings};
 use chrono::Utc;
@@ -124,6 +124,7 @@ pub fn configure_oauth_client(
         stored.expires_at_unix = 0;
         stored.user_email = None;
         save_gdrive_auth(&stored)?;
+        clear_staging_folder_cache(None);
     }
     Ok(current_gdrive_status())
 }
@@ -133,6 +134,7 @@ pub fn clear_gdrive_auth() -> Result<GDriveAuthStatus, String> {
     if path.exists() {
         let _ = fs::remove_file(&path);
     }
+    clear_staging_folder_cache(None);
     Ok(current_gdrive_status())
 }
 
@@ -208,6 +210,14 @@ fn google_drive_scope() -> String {
 fn google_drive_api_base() -> String {
     format!(
         "{}{}/drive/v3",
+        proto_https(),
+        concat!("www.googleapis", ".com")
+    )
+}
+
+fn google_drive_upload_base() -> String {
+    format!(
+        "{}{}/upload/drive/v3",
         proto_https(),
         concat!("www.googleapis", ".com")
     )
@@ -385,13 +395,13 @@ pub async fn start_interactive_oauth(proxy_cfg: &ProxySettings) -> Result<GDrive
 pub async fn ensure_valid_access_token(proxy_cfg: &ProxySettings) -> Result<String, String> {
     let mut stored = load_gdrive_auth();
     if stored.client_id.trim().is_empty() || stored.client_secret.trim().is_empty() {
-        return Err("Google Drive 尚未配置 OAuth 客户端凭证 (请在 Sidecar「偏好设置 → 云盘中转」完成绑定)".into());
+        return Err("[DRIVE_OAUTH_NOT_BOUND] Google Drive 尚未配置 OAuth 客户端凭证 (请在 Gemini Sidecar「偏好设置 → 云盘中转」完成绑定，或改用本地路径附图)".into());
     }
     let refresh_token = stored
         .refresh_token
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("Google Drive 尚未完成浏览器授权 (请在 Sidecar「偏好设置 → 云盘中转」点击授权)".to_string())?;
+        .ok_or("[DRIVE_OAUTH_NOT_BOUND] Google Drive 尚未完成浏览器授权 (请在 Gemini Sidecar「偏好设置 → 云盘中转」点击授权，或改用本地路径附图)".to_string())?;
 
     let now = Utc::now().timestamp();
     if let Some(ref existing) = stored.access_token {
@@ -776,4 +786,512 @@ pub async fn pull_private_drive_batch(
         "failed": failed,
         "results": results,
     }))
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchDrivePushItem {
+    pub local_path: String,
+    pub filename: Option<String>,
+}
+
+fn staging_folder_cache() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static FOLDER_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    FOLDER_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn clear_staging_folder_cache(folder_name: Option<&str>) {
+    if let Ok(mut guard) = staging_folder_cache().lock() {
+        match folder_name {
+            Some(name) => {
+                guard.remove(name);
+            }
+            None => guard.clear(),
+        }
+    }
+}
+
+pub fn infer_drive_mime_type(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        "txt" | "log" | "md" | "csv" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn build_multipart_related_body(
+    boundary: &str,
+    metadata_json: &str,
+    mime_type: &str,
+    file_bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(metadata_json.len() + file_bytes.len() + 256);
+    body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+    body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+    body.extend_from_slice(metadata_json.as_bytes());
+    body.extend_from_slice(format!("\r\n--{}\r\n", boundary).as_bytes());
+    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", mime_type).as_bytes());
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+    body
+}
+
+async fn ensure_staging_folder_id(
+    token: &str,
+    folder_name: &str,
+    proxy_cfg: &ProxySettings,
+) -> Result<String, String> {
+    let clean_folder = {
+        let trimmed = folder_name.trim();
+        if trimmed.is_empty() {
+            "_gemini_staging"
+        } else {
+            trimmed
+        }
+    };
+
+    if let Ok(guard) = staging_folder_cache().lock() {
+        if let Some(cached_id) = guard.get(clean_folder) {
+            return Ok(cached_id.clone());
+        }
+    }
+
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), format!("Bearer {}", token));
+
+    let escaped_q_name = clean_folder.replace('\\', "\\\\").replace('\'', "\\'");
+    let q = format!(
+        "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+        escaped_q_name
+    );
+    let list_url = format!(
+        "{}/files?q={}&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true",
+        google_drive_api_base(),
+        percent_encode(&q)
+    );
+
+    let (list_bytes, list_status, _, _) = fetch_bytes_with_smart_proxy(
+        &list_url,
+        "GET",
+        &headers,
+        None,
+        proxy_cfg,
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| format!("查询云盘中转目录 '{}' 失败: {}", clean_folder, e))?;
+
+    if !(200..300).contains(&list_status) {
+        return Err(format!(
+            "查询云盘中转目录 '{}' 返回 HTTP {}: {}",
+            clean_folder,
+            list_status,
+            String::from_utf8_lossy(&list_bytes)
+        ));
+    }
+
+    if let Ok(list_val) = serde_json::from_slice::<Value>(&list_bytes) {
+        if let Some(existing_id) = list_val
+            .get("files")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Ok(mut guard) = staging_folder_cache().lock() {
+                guard.insert(clean_folder.to_string(), existing_id.to_string());
+            }
+            return Ok(existing_id.to_string());
+        }
+    }
+
+    // Create private folder in Drive (never calls permissions.create, keeping 100% private access)
+    let mut create_headers = headers;
+    create_headers.insert(
+        "Content-Type".to_string(),
+        "application/json; charset=UTF-8".to_string(),
+    );
+    let create_url = format!(
+        "{}/files?fields=id,name&supportsAllDrives=true",
+        google_drive_api_base()
+    );
+    let create_body = json!({
+        "name": clean_folder,
+        "mimeType": "application/vnd.google-apps.folder"
+    })
+    .to_string();
+
+    let (create_bytes, create_status, _, _) = fetch_bytes_with_smart_proxy(
+        &create_url,
+        "POST",
+        &create_headers,
+        Some(create_body),
+        proxy_cfg,
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| format!("创建云盘私有中转目录 '{}' 失败: {}", clean_folder, e))?;
+
+    if !(200..300).contains(&create_status) {
+        return Err(format!(
+            "创建云盘私有中转目录 '{}' 返回 HTTP {}: {}",
+            clean_folder,
+            create_status,
+            String::from_utf8_lossy(&create_bytes)
+        ));
+    }
+
+    let created_val: Value =
+        serde_json::from_slice(&create_bytes).map_err(|e| e.to_string())?;
+    let new_id = created_val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("创建云盘目录 '{}' 响应缺少 id", clean_folder))?
+        .to_string();
+
+    if let Ok(mut guard) = staging_folder_cache().lock() {
+        guard.insert(clean_folder.to_string(), new_id.clone());
+    }
+    Ok(new_id)
+}
+
+async fn upload_bytes_to_drive_folder(
+    token: &str,
+    folder_id: &str,
+    drive_filename: &str,
+    mime_type: &str,
+    file_bytes: &[u8],
+    proxy_cfg: &ProxySettings,
+) -> Result<(Vec<u8>, u16, String), String> {
+    let boundary = format!("gsc_mp_{}", uuid::Uuid::new_v4().simple());
+    let meta_json = json!({
+        "name": drive_filename,
+        "parents": [folder_id]
+    })
+    .to_string();
+    let multipart_body = build_multipart_related_body(&boundary, &meta_json, mime_type, file_bytes);
+
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), format!("Bearer {}", token));
+    headers.insert(
+        "Content-Type".to_string(),
+        format!("multipart/related; boundary={}", boundary),
+    );
+
+    let upload_url = format!(
+        "{}/files?uploadType=multipart&fields=id,name,mimeType,size&supportsAllDrives=true",
+        google_drive_upload_base()
+    );
+
+    let (resp_bytes, status, _, route_used) = fetch_raw_with_smart_proxy(
+        &upload_url,
+        "POST",
+        &headers,
+        Some(multipart_body),
+        proxy_cfg,
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| format!("上传文件 '{}' 至云盘失败: {}", drive_filename, e))?;
+
+    Ok((resp_bytes, status, route_used))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_single_with_token(
+    token: &str,
+    source_path: &Path,
+    custom_filename: Option<&str>,
+    folder_name: &str,
+    initial_folder_id: &str,
+    delete_local: bool,
+    proxy_cfg: &ProxySettings,
+) -> Result<Value, String> {
+    if !source_path.exists() {
+        return Err(format!(
+            "本地待上传文件不存在: {}",
+            source_path.to_string_lossy()
+        ));
+    }
+    let file_bytes = fs::read(source_path)
+        .map_err(|e| format!("读取本地文件 '{}' 失败: {}", source_path.to_string_lossy(), e))?;
+    if file_bytes.is_empty() {
+        return Err(format!(
+            "本地文件 '{}' 为空 (0 bytes)，已中止上传",
+            source_path.to_string_lossy()
+        ));
+    }
+
+    let drive_filename = custom_filename
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            source_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "artifact.bin".to_string());
+    let mime_type = infer_drive_mime_type(&drive_filename);
+
+    let mut active_folder_id = initial_folder_id.to_string();
+    let (mut resp_bytes, mut status, mut route_used) = upload_bytes_to_drive_folder(
+        token,
+        &active_folder_id,
+        &drive_filename,
+        mime_type,
+        &file_bytes,
+        proxy_cfg,
+    )
+    .await?;
+
+    // If cached folder was deleted externally in Drive UI, refresh folder cache and retry once
+    if status == 404 {
+        clear_staging_folder_cache(Some(folder_name.trim()));
+        active_folder_id = ensure_staging_folder_id(token, folder_name, proxy_cfg).await?;
+        let retry = upload_bytes_to_drive_folder(
+            token,
+            &active_folder_id,
+            &drive_filename,
+            mime_type,
+            &file_bytes,
+            proxy_cfg,
+        )
+        .await?;
+        resp_bytes = retry.0;
+        status = retry.1;
+        route_used = retry.2;
+    }
+
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Google Drive 上传 '{}' 返回 HTTP {}: {}",
+            drive_filename,
+            status,
+            String::from_utf8_lossy(&resp_bytes)
+        ));
+    }
+
+    let parsed: Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| format!("解析 Google Drive 上传响应失败: {}", e))?;
+    let file_id = parsed
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Google Drive 上传响应缺少 fileId")?
+        .to_string();
+    let returned_name = parsed
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&drive_filename)
+        .to_string();
+    let returned_mime = parsed
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or(mime_type)
+        .to_string();
+
+    let mut deleted_local = false;
+    if delete_local && fs::remove_file(source_path).is_ok() {
+        deleted_local = true;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "fileId": file_id,
+        "filename": returned_name,
+        "localPath": source_path.to_string_lossy(),
+        "mimeType": returned_mime,
+        "byteLength": file_bytes.len(),
+        "stagingFolder": if folder_name.trim().is_empty() { "_gemini_staging" } else { folder_name.trim() },
+        "stagingFolderId": active_folder_id,
+        "routeUsed": route_used,
+        "deletedLocal": deleted_local,
+    }))
+}
+
+pub async fn push_private_drive_file(
+    local_path: &str,
+    custom_filename: Option<&str>,
+    folder_name: &str,
+    delete_local: bool,
+    proxy_cfg: &ProxySettings,
+) -> Result<Value, String> {
+    let clean_path = local_path.trim();
+    if clean_path.is_empty() {
+        return Err("Missing 'localPath'".into());
+    }
+    let token = ensure_valid_access_token(proxy_cfg).await?;
+    let folder_id = ensure_staging_folder_id(&token, folder_name, proxy_cfg).await?;
+    let source_path = PathBuf::from(clean_path);
+    push_single_with_token(
+        &token,
+        &source_path,
+        custom_filename,
+        folder_name,
+        &folder_id,
+        delete_local,
+        proxy_cfg,
+    )
+    .await
+}
+
+pub async fn push_private_drive_batch(
+    items: Vec<BatchDrivePushItem>,
+    folder_name: &str,
+    delete_local: bool,
+    proxy_cfg: &ProxySettings,
+) -> Result<Value, String> {
+    if items.is_empty() {
+        return Err("Batch 'localPaths' / 'items' array cannot be empty".into());
+    }
+    let token = std::sync::Arc::new(ensure_valid_access_token(proxy_cfg).await?);
+    let folder_id = std::sync::Arc::new(
+        ensure_staging_folder_id(&token, folder_name, proxy_cfg).await?,
+    );
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let folder_name_owned = folder_name.to_string();
+
+    let mut tasks = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let token_c = std::sync::Arc::clone(&token);
+        let folder_id_c = std::sync::Arc::clone(&folder_id);
+        let sem_c = std::sync::Arc::clone(&semaphore);
+        let proxy_c = proxy_cfg.clone();
+        let folder_name_c = folder_name_owned.clone();
+
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await;
+            let clean_lp = item.local_path.trim().to_string();
+            if clean_lp.is_empty() {
+                return (
+                    idx,
+                    json!({ "ok": false, "error": "Empty localPath in batch item" }),
+                );
+            }
+            let src = PathBuf::from(&clean_lp);
+            match push_single_with_token(
+                &token_c,
+                &src,
+                item.filename.as_deref(),
+                &folder_name_c,
+                &folder_id_c,
+                delete_local,
+                &proxy_c,
+            )
+            .await
+            {
+                Ok(val) => (idx, val),
+                Err(err) => (
+                    idx,
+                    json!({
+                        "ok": false,
+                        "localPath": clean_lp,
+                        "error": err,
+                    }),
+                ),
+            }
+        }));
+    }
+
+    let mut indexed_results = Vec::with_capacity(tasks.len());
+    for handle in tasks {
+        match handle.await {
+            Ok(pair) => indexed_results.push(pair),
+            Err(join_err) => indexed_results.push((
+                usize::MAX,
+                json!({ "ok": false, "error": join_err.to_string() }),
+            )),
+        }
+    }
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+
+    let results: Vec<Value> = indexed_results.into_iter().map(|(_, v)| v).collect();
+    let succeeded = results
+        .iter()
+        .filter(|v| v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+        .count();
+    let failed = results.len() - succeeded;
+
+    Ok(json!({
+        "ok": failed == 0,
+        "count": results.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "stagingFolderId": folder_id.as_str(),
+        "results": results,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_infer_drive_mime_type() {
+        assert_eq!(infer_drive_mime_type("capture.PNG"), "image/png");
+        assert_eq!(infer_drive_mime_type("photo.jpeg"), "image/jpeg");
+        assert_eq!(infer_drive_mime_type("sprite.webp"), "image/webp");
+        assert_eq!(infer_drive_mime_type("archive.zip"), "application/zip");
+        assert_eq!(infer_drive_mime_type("raw.custom"), "application/octet-stream");
+    }
+
+    #[test]
+    fn test_build_multipart_related_body_preserves_binary_bytes() {
+        let png_sample: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\xfe\xff";
+        let meta = "{\"name\":\"shot.png\",\"parents\":[\"fld_123\"]}";
+        let body = build_multipart_related_body("bnd_test", meta, "image/png", png_sample);
+
+        assert!(body.starts_with(b"--bnd_test\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"));
+        assert!(body.ends_with(b"\r\n--bnd_test--\r\n"));
+        assert!(body
+            .windows(png_sample.len())
+            .any(|window| window == png_sample));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_push_drive_smoke() {
+        let Ok(target_path) = std::env::var("GSC_TEST_PUSH_PATH") else {
+            return;
+        };
+        let delete_local = std::env::var("GSC_TEST_DELETE_LOCAL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let settings = crate::config::load_settings();
+        let res = push_private_drive_file(
+            &target_path,
+            None,
+            "_gemini_staging",
+            delete_local,
+            &settings.proxy,
+        )
+        .await
+        .expect("push_private_drive_file live smoke test failed");
+        println!("LIVE_PUSH_RESULT={}", serde_json::to_string(&res).unwrap());
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(!res
+            .get("fileId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty());
+    }
 }

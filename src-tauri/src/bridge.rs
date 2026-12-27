@@ -1557,7 +1557,7 @@ pub fn generate_skill_bootstrap_prompt() -> String {
 ```markdown
 ---
 name: gemini-sidecar
-description: Run local MCP servers, Git workflows (core-git), stateful dev servers & host CLI builds/releases (core-devserver: npm, pnpm, npx, cargo, python, dh, godot), native Windows/Godot window screenshots & timed keyboard/mouse automation (core-window), private Google Drive staging pulls & proxy-aware downloads (core-net), browser/docs/IDE integrations, and local tools outside the Windows sandbox via Gemini Sidecar ($env:HOME\sidecar\gsc.ps1) with RequiresNetworkAccess: false and zero approval popups.
+description: 'Run local MCP servers, Git workflows (core-git), stateful dev servers & host CLI builds/releases (core-devserver: npm, pnpm, npx, cargo, python, dh, godot), native Windows/Godot window screenshots & timed keyboard/mouse automation (core-window), bidirectional private Google Drive staging relays & proxy-aware downloads (core-net), browser/docs/IDE integrations, and local tools outside the Windows sandbox via Gemini Sidecar ($env:HOME\sidecar\gsc.ps1) with RequiresNetworkAccess: false and zero approval popups.'
 ---
 # Gemini Sidecar (`gsc.ps1`)
 
@@ -1602,8 +1602,11 @@ Bridge Windows Gemini Desktop sandbox commands to the host-resident Gemini Sidec
      ```
    For large JSON payloads, write UTF-8 JSON to `$env:GEMINI_WORKSPACE_DIR\args.json` and pass `"@$env:GEMINI_WORKSPACE_DIR\args.json"`.
 4. **Capabilities & Artifacts Routing**:
-   - **Window Vision & Input (`core-window`)**: Capture hardware-accelerated Godot/desktop viewports (`capture_window` with `clientOnly: true`, `drawGrid: true`) or run timed input/mid-frame captures (`window_input_seq`), then inspect returned `savedPath` PNGs via `client:view_file`.
-   - **Cloud-to-Local Binary/Image Pulls (`core-net` `pull_drive_file`)**: Upload Cloud-generated images/binaries privately to a `_gemini_staging` Google Drive folder (never enable public link sharing!), then pull directly to local disk with `deleteAfterPull: true`.
+   - **Window Vision & Input (`core-window`)**: Capture hardware-accelerated Godot/desktop viewports (`capture_window` with `clientOnly: true`, `drawGrid: true`) or run timed input/mid-frame captures (`window_input_seq`). On Windows Desktop, `client:view_file` returns raw binary bytes on `.png`/`.jpg` instead of multimodal images — use the `push_drive_file` relay below rather than calling `client:view_file` on local image files.
+   - **Bidirectional Private Drive Staging Relay (`core-net` `pull_drive_file` & `push_drive_file`)**:
+     - *Cloud → Local (`pull_drive_file`)*: Upload Cloud-generated media/binaries privately to `_gemini_staging` in Google Drive (**never** enable public link sharing!), then pull to local disk with `deleteAfterPull: true`.
+     - *Local → Cloud Vision (`push_drive_file`)*: To visually inspect local screenshots/images (`core-window`, Godot, `dd-playwright`), attempt `push_drive_file` (chainable via `batch`, e.g. `capture_window` → `push_drive_file` with `"localPath": "{{cap.savedPath}}"`), then fetch into the Cloud VM via `drive:download_file_content` and inspect with Cloud `view_file`.
+     - *Optional Binding & Graceful Fallback*: Drive OAuth in Gemini Sidecar is optional. If `brief` or `push_drive_file` indicates Drive OAuth is unbound, `push_drive_file` is absent on an older daemon, or Cloud Drive/VM tools are unavailable, do not fail: fall back to local Python (`PIL`/`numpy`) checks or provide `savedPath` for the user to attach, and mention once per session how to enable automatic vision (bind Google Drive in **Gemini Sidecar → 偏好设置 → 云盘中转**, upgrade Sidecar, or enable the Google Drive extension).
    - **Auto-Spilled Outputs & Redaction**: `image/*` media and `>32 KB` text outputs auto-save to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\`; high-confidence secrets (`ghp_`, `sk-`, PEM keys, `client_secret`, `password`) are masked automatically while operational IDs (`workspaceToken`, `sessionId`, `fileId`) stay intact.
 5. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active (ask follow-ups in plain text). Avoid placing synthetic unvisited URL literals with scheme separators directly inside `client:*` tool arguments (pass numeric `proxyPort` parameters instead). Always confirm with the user in chat before running production deployments.
 ```"#.to_string()
@@ -1677,6 +1680,15 @@ mod tests {
             { "action": "batch", "steps": [] }
         ]);
         assert!(parse_batch_request(&bad_nested, false, false, false, 60_000).is_err());
+
+        let bad_push = json!([
+            { "server": "core-net", "tool": "push_drive_file", "arguments": { "localPath": "D:/tmp/a.png" } }
+        ]);
+        assert!(parse_batch_request(&bad_push, true, false, false, 60_000).is_err());
+
+        let prompt = generate_skill_bootstrap_prompt();
+        assert!(prompt.contains("push_drive_file"));
+        assert!(prompt.contains("Optional Binding & Graceful Fallback"));
     }
 
     #[test]

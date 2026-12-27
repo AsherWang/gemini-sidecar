@@ -104,7 +104,7 @@ impl SidecarHub {
                 "core-net",
                 settings.builtins.core_net,
                 builtin_net_tools(),
-                "SOCKS5h/HTTP proxy auto-negotiated downloader & image probe",
+                "SOCKS5h/HTTP proxy auto-negotiated downloader, image probe & bidirectional private Drive relay",
             ),
             (
                 "core-window",
@@ -173,9 +173,19 @@ impl SidecarHub {
                 continue;
             }
             let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+            let tag = if name == "core-net" {
+                if crate::gdrive::current_gdrive_status().authorized {
+                    "builtin, driveOAuth=bound"
+                } else {
+                    "builtin, driveOAuth=unbound"
+                }
+            } else {
+                "builtin"
+            };
             lines.push(format!(
-                "- **{}** (`builtin`): {}",
+                "- **{}** (`{}`): {}",
                 name,
+                tag,
                 tool_names.join(", ")
             ));
         }

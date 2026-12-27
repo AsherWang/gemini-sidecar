@@ -20,8 +20,10 @@
 - **`[暂不实现]` 任何形式的交互式审批弹窗（原生托盘确认框 / `ask` 审批模式）**
   - **暂不实现原因**：`gemini-sidecar` 的核心价值正是消除官方沙箱繁琐的逐次确认弹窗；安全边界一律通过静态配置（如目录白名单、硬拦截 `--force`、输出密钥自动脱敏、真人动鼠标自动退让）静默执行。
 
-## 3. 已完成里程碑归档（截至 v0.2.0）
+## 3. 已完成里程碑归档（截至 v0.2.0+）
 
+- **Unreleased (post-v0.2.0)**：
+  - `core-net` 双向私有云盘中转闭环：新增 `push_drive_file`（单文件 `localPath` 与 4 路并发批量 `localPaths`/`items` 上传至私有 `_gemini_staging` 目录，零公开链接分享，支持与 `core-window` `capture_window` 在 `gsc.ps1 batch` 中链式回传 `fileId` 供云端多模态看图），`gsc.ps1 brief` 实时透出 `driveOAuth=bound|unbound`，未绑定时返回确定性 `[DRIVE_OAUTH_NOT_BOUND]` 标识并在 Skill 模板中沉淀会话级降级提醒策略。
 - **v0.2.0**：
   - 单次 IPC 批量与链式编排（`gsc.ps1 batch_read` 8 路只读并发与写操作原子预检拦截；`gsc.ps1 batch` 顺序 `{{<stepId>.<field>}}` / `{{prev.<field>}}` 强类型跨步插值与空值熔断；`argumentsRaw` 无损 JSON 透传）。
   - 零外部依赖高置信度输出密钥脱敏（`redact.rs` 自动遮蔽 PEM 私钥、内嵌账密、Bearer/JWT、主流厂商前缀 Token 与明确机密键值并保留 4 位指纹，跳过 `image/*` Base64 与业务句柄，无冗余 UI 开关）。
