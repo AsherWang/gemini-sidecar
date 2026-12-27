@@ -685,10 +685,11 @@ pub fn builtin_net_tools() -> Vec<McpToolSchema> {
                     },
                     "filename": { "type": "string", "description": "Optional target filename on Google Drive for single localPath upload (defaults to local basename)" },
                     "folderName": { "type": "string", "description": "Private Google Drive staging folder name (default '_gemini_staging')" },
-                    "deleteLocal": { "type": "boolean", "description": "Delete local staging file after confirmed Drive upload succeeds (default false)" }
+                    "deleteLocal": { "type": "boolean", "description": "Delete local staging file after confirmed Drive upload succeeds (default false)" },
+                    "pruneOlderThanHours": { "type": "number", "description": "Automatically prune staging files older than N hours inside the private staging folder in the background (default 24; pass 0 to disable)" }
                 },
                 "usageNotes": [
-                    "Upload local screenshots or binary artifacts privately to '_gemini_staging' in Google Drive (never enable public link sharing), then download into the Cloud VM via drive:download_file_content for multimodal inspection via Cloud view_file.",
+                    "Upload local screenshots or binary artifacts privately to '_gemini_staging' in Google Drive (never enable public link sharing), then download into the Cloud VM via drive:download_file_content for multimodal inspection via Cloud view_file. Expired staging files (>24h) are swept automatically in the background.",
                     "Chainable with core-window in a single gsc.ps1 batch call: step 1 capture_window (id='cap'), step 2 push_drive_file with localPath='{{cap.savedPath}}'.",
                     "Google Drive OAuth binding is optional (check driveOAuth=bound|unbound in gsc.ps1 brief). On [DRIVE_OAUTH_NOT_BOUND], fall back to local Python checks or ask the user to attach savedPath, and mention once per session how to bind Google Drive in Gemini Sidecar -> Preferences -> Drive Relay."
                 ],
@@ -1171,6 +1172,10 @@ pub async fn execute_builtin_net(
                 .get("deleteLocal")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let prune_older_than_hours = args
+                .get("pruneOlderThanHours")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(crate::gdrive::DEFAULT_STAGING_PRUNE_HOURS);
 
             if let Some(raw_items) = args.get("items").and_then(|v| v.as_array()) {
                 let batch: Vec<crate::gdrive::BatchDrivePushItem> = raw_items
@@ -1190,6 +1195,7 @@ pub async fn execute_builtin_net(
                     batch,
                     folder_name,
                     delete_local,
+                    prune_older_than_hours,
                     &settings.proxy,
                 )
                 .await;
@@ -1208,6 +1214,7 @@ pub async fn execute_builtin_net(
                     batch,
                     folder_name,
                     delete_local,
+                    prune_older_than_hours,
                     &settings.proxy,
                 )
                 .await;
@@ -1223,6 +1230,7 @@ pub async fn execute_builtin_net(
                 custom_filename,
                 folder_name,
                 delete_local,
+                prune_older_than_hours,
                 &settings.proxy,
             )
             .await

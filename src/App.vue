@@ -124,7 +124,7 @@ const devLogLines = ref<string[]>([]);
 
 // Auto-updater state
 const LAST_UPDATE_CHECK_KEY = "gsc-last-update-check";
-const currentAppVersion = ref("0.2.0");
+const currentAppVersion = ref("0.2.1");
 const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);
@@ -2273,10 +2273,10 @@ function formatTime(iso: string): string {
           <div class="help-purpose-box">
             <div class="help-purpose-title">这是用来做什么的？（按需配置）</div>
             <p>
-              Gemini 生图工具与云端沙箱产出的<strong>图片物料、ZIP、Office/PDF 等二进制文件</strong>运行在云端容器内，无法像纯文本代码那样直接写进本地硬盘；而桌面端自带的云盘下载器在本地代理环境下容易连接超时。
+              打通本地环境与云端沙箱之间的<strong>双向私有二进制中转</strong>：① 将 Gemini 云端生成的<strong>图片物料、ZIP、Office/PDF</strong>免超时直拉回本地项目目录；② 将本机<strong>桌面或游戏窗口截图</strong>静默回传供云端多模态看图自检。
             </p>
             <p style="margin-top: 6px">
-              绑定云盘中转后，Gemini 只需将文件<strong>私有存入云盘临时目录</strong>（无需开放“任何人可访问”的公开外链，零泄密风险），Sidecar 会自动探测直连或回退本地代理将其<strong>秒拉到本地项目目录，并在校验落盘后自动删掉云盘临时文件</strong>（云盘零残留）。若平时不需要让 Gemini 出图落本地，可跳过不配。
+              全程仅读写您个人云盘的<strong>私有 <code>_gemini_staging</code> 临时目录</strong>（严禁开放任何公开外链，零泄密风险），自动直连探测或回退本地代理，拉取即焚并自动清理超过 24 小时的过期截图。若无需云端出图落盘或本地截图自动看图，可跳过不配。
             </p>
           </div>
 

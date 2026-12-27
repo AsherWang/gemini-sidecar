@@ -794,10 +794,20 @@ pub struct BatchDrivePushItem {
     pub filename: Option<String>,
 }
 
-fn staging_folder_cache() -> &'static std::sync::Mutex<HashMap<String, String>> {
-    static FOLDER_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+const STAGING_FOLDER_CACHE_TTL_SECS: i64 = 1800;
+const STAGING_PRUNE_THROTTLE_SECS: i64 = 1800;
+pub const DEFAULT_STAGING_PRUNE_HOURS: u64 = 24;
+
+fn staging_folder_cache() -> &'static std::sync::Mutex<HashMap<String, (String, i64)>> {
+    static FOLDER_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, i64)>>> =
         std::sync::OnceLock::new();
     FOLDER_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn staging_prune_last_run() -> &'static std::sync::Mutex<HashMap<String, i64>> {
+    static PRUNE_LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    PRUNE_LAST.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 fn clear_staging_folder_cache(folder_name: Option<&str>) {
@@ -809,6 +819,120 @@ fn clear_staging_folder_cache(folder_name: Option<&str>) {
             None => guard.clear(),
         }
     }
+    if folder_name.is_none() {
+        if let Ok(mut prune_guard) = staging_prune_last_run().lock() {
+            prune_guard.clear();
+        }
+    }
+}
+
+pub fn build_staging_prune_query(folder_id: &str, cutoff_rfc3339: &str) -> Result<String, String> {
+    let clean_id = folder_id.trim();
+    if clean_id.len() < 8
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid Drive staging folderId".into());
+    }
+    let clean_cutoff = cutoff_rfc3339.trim();
+    if clean_cutoff.is_empty() || clean_cutoff.contains('\'') {
+        return Err("Invalid RFC3339 cutoff timestamp".into());
+    }
+    Ok(format!(
+        "'{}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false and modifiedTime < '{}'",
+        clean_id, clean_cutoff
+    ))
+}
+
+fn maybe_spawn_staging_ttl_sweep(
+    token: String,
+    folder_id: String,
+    max_age_hours: u64,
+    proxy_cfg: ProxySettings,
+) {
+    if max_age_hours == 0 {
+        return;
+    }
+    let now_unix = Utc::now().timestamp();
+    if let Ok(mut guard) = staging_prune_last_run().lock() {
+        if let Some(&last_ts) = guard.get(&folder_id) {
+            if now_unix - last_ts < STAGING_PRUNE_THROTTLE_SECS {
+                return;
+            }
+        }
+        guard.insert(folder_id.clone(), now_unix);
+    } else {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let clamped_hours = max_age_hours.min(24 * 365) as i64;
+        let cutoff = (Utc::now() - chrono::Duration::hours(clamped_hours))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let Ok(q) = build_staging_prune_query(&folder_id, &cutoff) else {
+            return;
+        };
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), format!("Bearer {}", token));
+        let list_url = format!(
+            "{}/files?q={}&fields=files(id,name)&pageSize=40&supportsAllDrives=true&includeItemsFromAllDrives=true",
+            google_drive_api_base(),
+            percent_encode(&q)
+        );
+        let Ok((list_bytes, list_status, _, _)) = fetch_bytes_with_smart_proxy(
+            &list_url,
+            "GET",
+            &headers,
+            None,
+            &proxy_cfg,
+            None,
+            false,
+        )
+        .await
+        else {
+            return;
+        };
+        if !(200..300).contains(&list_status) {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(&list_bytes) else {
+            return;
+        };
+        let Some(files) = parsed.get("files").and_then(|v| v.as_array()) else {
+            return;
+        };
+        for item in files {
+            let Some(fid) = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            if !fid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            let del_url = format!(
+                "{}/files/{}?supportsAllDrives=true",
+                google_drive_api_base(),
+                fid
+            );
+            let _ = fetch_bytes_with_smart_proxy(
+                &del_url,
+                "DELETE",
+                &headers,
+                None,
+                &proxy_cfg,
+                None,
+                false,
+            )
+            .await;
+        }
+    });
 }
 
 pub fn infer_drive_mime_type(filename: &str) -> &'static str {
@@ -863,9 +987,12 @@ async fn ensure_staging_folder_id(
         }
     };
 
+    let now_unix = Utc::now().timestamp();
     if let Ok(guard) = staging_folder_cache().lock() {
-        if let Some(cached_id) = guard.get(clean_folder) {
-            return Ok(cached_id.clone());
+        if let Some((cached_id, cached_at)) = guard.get(clean_folder) {
+            if now_unix - *cached_at < STAGING_FOLDER_CACHE_TTL_SECS {
+                return Ok(cached_id.clone());
+            }
         }
     }
 
@@ -914,7 +1041,7 @@ async fn ensure_staging_folder_id(
             .filter(|s| !s.trim().is_empty())
         {
             if let Ok(mut guard) = staging_folder_cache().lock() {
-                guard.insert(clean_folder.to_string(), existing_id.to_string());
+                guard.insert(clean_folder.to_string(), (existing_id.to_string(), now_unix));
             }
             return Ok(existing_id.to_string());
         }
@@ -967,7 +1094,7 @@ async fn ensure_staging_folder_id(
         .to_string();
 
     if let Ok(mut guard) = staging_folder_cache().lock() {
-        guard.insert(clean_folder.to_string(), new_id.clone());
+        guard.insert(clean_folder.to_string(), (new_id.clone(), now_unix));
     }
     Ok(new_id)
 }
@@ -1133,6 +1260,7 @@ pub async fn push_private_drive_file(
     custom_filename: Option<&str>,
     folder_name: &str,
     delete_local: bool,
+    prune_older_than_hours: u64,
     proxy_cfg: &ProxySettings,
 ) -> Result<Value, String> {
     let clean_path = local_path.trim();
@@ -1142,7 +1270,7 @@ pub async fn push_private_drive_file(
     let token = ensure_valid_access_token(proxy_cfg).await?;
     let folder_id = ensure_staging_folder_id(&token, folder_name, proxy_cfg).await?;
     let source_path = PathBuf::from(clean_path);
-    push_single_with_token(
+    let out = push_single_with_token(
         &token,
         &source_path,
         custom_filename,
@@ -1151,13 +1279,26 @@ pub async fn push_private_drive_file(
         delete_local,
         proxy_cfg,
     )
-    .await
+    .await?;
+    let effective_folder_id = out
+        .get("stagingFolderId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&folder_id)
+        .to_string();
+    maybe_spawn_staging_ttl_sweep(
+        token,
+        effective_folder_id,
+        prune_older_than_hours,
+        proxy_cfg.clone(),
+    );
+    Ok(out)
 }
 
 pub async fn push_private_drive_batch(
     items: Vec<BatchDrivePushItem>,
     folder_name: &str,
     delete_local: bool,
+    prune_older_than_hours: u64,
     proxy_cfg: &ProxySettings,
 ) -> Result<Value, String> {
     if items.is_empty() {
@@ -1231,6 +1372,15 @@ pub async fn push_private_drive_batch(
         .count();
     let failed = results.len() - succeeded;
 
+    if succeeded > 0 {
+        maybe_spawn_staging_ttl_sweep(
+            token.as_ref().clone(),
+            folder_id.as_ref().clone(),
+            prune_older_than_hours,
+            proxy_cfg.clone(),
+        );
+    }
+
     Ok(json!({
         "ok": failed == 0,
         "count": results.len(),
@@ -1267,6 +1417,18 @@ mod tests {
             .any(|window| window == png_sample));
     }
 
+    #[test]
+    fn test_build_staging_prune_query_strictly_scoped_to_folder() {
+        let q = build_staging_prune_query("1AbC_dEf-987654321", "2026-12-26T00:00:00Z").unwrap();
+        assert!(q.starts_with("'1AbC_dEf-987654321' in parents and "));
+        assert!(q.contains("mimeType != 'application/vnd.google-apps.folder'"));
+        assert!(q.contains("modifiedTime < '2026-12-26T00:00:00Z'"));
+
+        assert!(build_staging_prune_query("short", "2026-12-26T00:00:00Z").is_err());
+        assert!(build_staging_prune_query("bad' or true", "2026-12-26T00:00:00Z").is_err());
+        assert!(build_staging_prune_query("1AbC_dEf-987654321", "bad'time").is_err());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn test_live_push_drive_smoke() {
@@ -1282,6 +1444,7 @@ mod tests {
             None,
             "_gemini_staging",
             delete_local,
+            DEFAULT_STAGING_PRUNE_HOURS,
             &settings.proxy,
         )
         .await

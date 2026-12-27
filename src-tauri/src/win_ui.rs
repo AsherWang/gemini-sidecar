@@ -1658,7 +1658,7 @@ pub fn builtin_window_tools() -> Vec<McpToolSchema> {
                     }
                 },
                 "usageNotes": [
-                    "Pass clientOnly=true for games/apps so (0,0) aligns with the inner drawable viewport, and inspect the returned savedPath PNG via client:view_file.",
+                    "Pass clientOnly=true for games/apps so (0,0) aligns with the inner drawable viewport; on Windows Desktop, inspect local screenshots multimodally by chaining core-net push_drive_file (localPath='{{cap.savedPath}}') -> Cloud drive:download_file_content -> Cloud view_file.",
                     "Enable drawGrid=true before clicking UI buttons to read exact pixel coordinates from the overlaid 100px/200px ruler."
                 ],
                 "examples": [
