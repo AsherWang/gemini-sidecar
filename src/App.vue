@@ -124,7 +124,7 @@ const devLogLines = ref<string[]>([]);
 
 // Auto-updater state
 const LAST_UPDATE_CHECK_KEY = "gsc-last-update-check";
-const currentAppVersion = ref("0.2.1");
+const currentAppVersion = ref("0.2.2");
 const updateStatus = ref<AppUpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const installingUpdate = ref(false);

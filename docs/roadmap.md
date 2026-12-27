@@ -23,8 +23,11 @@
 - **`[暂不实现]` 任何形式的交互式审批弹窗（原生托盘确认框 / `ask` 审批模式）**
   - **暂不实现原因**：`gemini-sidecar` 的核心价值正是消除官方沙箱繁琐的逐次确认弹窗；安全边界一律通过静态配置（如目录白名单、硬拦截 `--force`、输出密钥自动脱敏、真人动鼠标自动退让）静默执行。
 
-## 3. 已完成里程碑归档（截至 v0.2.1）
+## 3. 已完成里程碑归档（截至 v0.2.2）
 
+- **v0.2.2**：
+  - 按设备静默热更与多电脑版本兼容协商架构：云端 `SKILL.md` 锁定为账号全局通用瘦路由（严禁内嵌自改写指令以符合 Google Skill `ZIP_NOT_CLEAN` 安全扫描规范），动态路由规则（`Host Routing Notes`）、工具级 `usageNotes`/`examples` 与支持的 CLI 动作集全部随本机客户端启动经 `gsc.ps1 brief` / `schema` 实时静默下发。
+  - 跨设备旧版客户端防冲突与后台升级提醒：Rust 守护进程在启动后 8 秒及每 6 小时静默检查远端新版本（即使最小化驻留托盘未开界面亦生效），在 `gsc.ps1 brief` 头部输出 `> Host: vX.Y.Z | updateAvailable=vA.B.C | actions=...`；同一 Gemini 账号切换至旧版电脑时自动按该机实际 `brief` 能力优雅降级执行（不篡改云端 Skill、零跨机乒乓覆盖）并友好提示一次客户端可更新。
 - **v0.2.1**：
   - `core-net` 双向私有云盘中转闭环：新增 `push_drive_file`（单文件 `localPath` 与 4 路并发批量 `localPaths`/`items` 原生二进制上传至私有 `_gemini_staging` 目录，零公开链接分享，支持与 `core-window` `capture_window` 在 `gsc.ps1 batch` 中链式回传 `fileId` 供云端多模态看图）。
   - 云盘 `_gemini_staging` 临时文件自动过期清理与目录缓存自愈：上传成功后按节流周期在后台静默清理 `_gemini_staging` 内超过 24 小时（可通过 `pruneOlderThanHours` 调整）的历史截图/临时产物，目录 ID 缓存支持 30 分钟新鲜度刷新与 `404` 自愈重建。

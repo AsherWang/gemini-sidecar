@@ -13,8 +13,8 @@
 | `gdrive.rs` | 本地回环 Google Drive OAuth 2.0 授权（持久化于 `%LOCALAPPDATA%\GeminiSidecar\gdrive_auth.json` 并自动续期 `refresh_token`，未绑定时返回结构化 `[DRIVE_OAUTH_NOT_BOUND]` 标识），支持双向私有 `_gemini_staging` 目录单文件或 4 路并发批量拉取（`pull_private_drive_*`，含 `.zip` 解压与阅后即焚）与本地截图/二进制回传（`push_private_drive_*`，零公开分享链接、目录缓存 30 分钟刷新与 404 自愈重建、后台静默清理超过 24 小时的过期中转文件）。 |
 | `mcp_client.rs` | 外部 `stdio` 与 `streamable-http` MCP 连接池：支持单服务独立代理开关、`stderr` 尾部缓冲、断连自动重连与超时 `notifications/cancelled` 通知。 |
 | `config.rs` | `%LOCALAPPDATA%\GeminiSidecar` 原子配置读写（含 `.bak` 快照）、宿主机工具链（`fnm` / `nvm` / `pnpm` / `cargo` / `uvx`）路径探测、Antigravity / Cursor / Claude Desktop 配置扫描与一键粘贴 JSON 导入。 |
-| `bridge.rs` | 沙箱目录 `%USERPROFILE%\.gemini\users\*` 探测与 `sidecar/gsc.ps1` 自动注入、退避式无锁 NTFS IPC 队列、7 天 TTL 产物清理、单次 IPC 批量编排引擎（`batch_read` 最多 32 步 8 路并发 + 原子只读预检；`batch` 顺序 `{{<stepId>.<field>}}` / `{{prev.<field>}}` 强类型跨步插值与缺值熔断；`argumentsRaw` 无损 UTF-8 JSON 透传；`logs` 最近调用诊断）以及**云端定型瘦路由 Skill（~60 行，含可选云盘绑定降级提醒）+ 内置工具 `input_schema`（`usageNotes` / `examples`）按需自热更架构**。 |
-| `lib.rs` | Tauri 状态中枢（`brief` 实时透出 `driveOAuth=bound\|unbound` 状态）、Win32 单实例唤醒、系统托盘菜单、托盘隐藏态零轮询事件推送、图标运行时注入，以及复用本地代理的 `tauri-plugin-updater` 更新器（12 小时唤醒静默复检、停机清锁后升级）。 |
+| `bridge.rs` | 沙箱目录 `%USERPROFILE%\.gemini\users\*` 探测与 `sidecar/gsc.ps1` + `SKILL.md` 启动注入、退避式无锁 NTFS IPC 队列、7 天 TTL 产物清理、单次 IPC 批量编排引擎（`batch_read` / `batch` / `skill_md` / `logs`）以及**账号全局瘦路由 `SKILL.md`（严禁内嵌自改写指令以防触发云端 `ZIP_NOT_CLEAN` 安全扫描拦截）+ 按设备实时 `brief`/`schema` 自热更与多电脑版本兼容协商架构**。 |
+| `lib.rs` | Tauri 状态中枢（`brief` 头部实时透出当前设备 `Host: vX.Y.Z`、支持动作集 `actions=...`、后台 6 小时静默探测到的 `updateAvailable=vX.Y.Z` 提示、`driveOAuth=bound\|unbound` 及动态 `Host Routing Notes`）、Win32 单实例唤醒、系统托盘菜单、托盘隐藏态零轮询事件推送、图标运行时注入与代理优先的 `tauri-plugin-updater` 更新器。 |
 
 ## 2. 前端与构建脚本（`src/` & `scripts/`）
 

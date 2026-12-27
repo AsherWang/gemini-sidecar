@@ -46,6 +46,7 @@ pub struct SidecarHub {
     pub mcp_pool: ExternalMcpPool,
     pub dev_servers: DevServerManager,
     pub call_logs: Mutex<VecDeque<CallLogEntry>>,
+    pub latest_remote_version: Mutex<Option<String>>,
     app_handle: std::sync::OnceLock<tauri::AppHandle>,
 }
 
@@ -61,6 +62,7 @@ impl SidecarHub {
             mcp_pool: ExternalMcpPool::default(),
             dev_servers: DevServerManager::default(),
             call_logs: Mutex::new(VecDeque::with_capacity(200)),
+            latest_remote_version: Mutex::new(None),
             app_handle: std::sync::OnceLock::new(),
         }
     }
@@ -149,8 +151,22 @@ impl SidecarHub {
     pub async fn build_brief_markdown(&self) -> String {
         let settings = self.settings.lock().await.clone();
         let discovered = self.discovered_toolchains.lock().await.clone();
+        let remote_ver = self.latest_remote_version.lock().await.clone();
+        let update_badge = match remote_ver {
+            Some(ref v) if v != env!("CARGO_PKG_VERSION") => {
+                format!(" | `updateAvailable=v{}` (upgrade in 偏好设置 → 版本更新)", v)
+            }
+            _ => String::new(),
+        };
         let mut lines = vec![
             "# Gemini Sidecar Active MCP Servers".to_string(),
+            format!(
+                "> Host: `v{}`{} | `skillRev={}` | `actions={}`",
+                env!("CARGO_PKG_VERSION"),
+                update_badge,
+                crate::bridge::SKILL_TEMPLATE_REV,
+                crate::bridge::SUPPORTED_IPC_ACTIONS
+            ),
             String::new(),
         ];
 
@@ -230,10 +246,17 @@ impl SidecarHub {
         }
 
         lines.push(String::new());
+        lines.push("## Host Routing Notes".to_string());
         lines.push(
-            "Tip: Use `gsc.ps1 schema <server> <tool>` to inspect schemas, or `gsc.ps1 batch_read '[...]'` / `gsc.ps1 batch '{...}'` to combine multiple calls into a single IPC roundtrip."
+            "- Inspect full tool schemas, `usageNotes`, and `examples` via `gsc.ps1 schema <server> <tool>`; combine >=2 calls via `gsc.ps1 batch_read '[...]'` (read-only) or `gsc.ps1 batch '{...}'` (sequential `{{stepId.field}}` chaining)."
                 .to_string(),
         );
+        if settings.builtins.core_window && settings.builtins.core_net {
+            lines.push(
+                "- Local screenshot multimodal loop: chain `core-window` `capture_window` -> `core-net` `push_drive_file` (`localPath: '{{cap.savedPath}}'`) -> Cloud `drive:download_file_content` -> Cloud `view_file` (when `driveOAuth=bound`)."
+                    .to_string(),
+            );
+        }
         lines.join("\n")
     }
 
@@ -867,26 +890,32 @@ async fn check_app_update(
     let base_url = releases_web_url();
 
     match query_remote_update(&app, &proxy_cfg).await {
-        Ok(Some(update)) => Ok(AppUpdateStatus {
-            current_version,
-            has_update: true,
-            latest_version: Some(update.version),
-            notes: update.body,
-            pub_date: update.date.map(|d| d.to_string()),
-            can_silent_install,
-            release_url: format!("{}/latest", base_url),
-            status_message: None,
-        }),
-        Ok(None) => Ok(AppUpdateStatus {
-            current_version,
-            has_update: false,
-            latest_version: None,
-            notes: None,
-            pub_date: None,
-            can_silent_install,
-            release_url: base_url,
-            status_message: Some("当前已是最新版本".into()),
-        }),
+        Ok(Some(update)) => {
+            *hub.latest_remote_version.lock().await = Some(update.version.clone());
+            Ok(AppUpdateStatus {
+                current_version,
+                has_update: true,
+                latest_version: Some(update.version),
+                notes: update.body,
+                pub_date: update.date.map(|d| d.to_string()),
+                can_silent_install,
+                release_url: format!("{}/latest", base_url),
+                status_message: None,
+            })
+        }
+        Ok(None) => {
+            *hub.latest_remote_version.lock().await = None;
+            Ok(AppUpdateStatus {
+                current_version,
+                has_update: false,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                can_silent_install,
+                release_url: base_url,
+                status_message: Some("当前已是最新版本".into()),
+            })
+        }
         Err(err) => {
             if err.contains("404")
                 || err.contains("Not Found")
@@ -1084,6 +1113,22 @@ pub fn run() {
                 let hub_bg = Arc::clone(&hub);
                 tauri::async_runtime::spawn(async move {
                     start_ipc_background_loop(hub_bg);
+                });
+
+                // Silent background release probe (8s after startup + every 6h) so `gsc.ps1 brief`
+                // can surface `updateAvailable` even on secondary PCs running minimized in tray.
+                let hub_upd = Arc::clone(&hub);
+                let app_upd = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    loop {
+                        let proxy_cfg = hub_upd.settings.lock().await.proxy.clone();
+                        if let Ok(opt) = query_remote_update(&app_upd, &proxy_cfg).await {
+                            *hub_upd.latest_remote_version.lock().await =
+                                opt.map(|u| u.version);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
                 });
 
                 // Build native Windows System Tray

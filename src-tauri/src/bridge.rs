@@ -187,6 +187,7 @@ pub fn discover_sandbox_users() -> Vec<BridgeTargetStatus> {
 
 pub fn inject_bridges() -> Result<Vec<BridgeTargetStatus>, String> {
     let targets = discover_sandbox_users();
+    let canonical_skill = generate_canonical_skill_markdown();
     for t in &targets {
         let sidecar_dir = PathBuf::from(&t.sandbox_home).join("sidecar");
         fs::create_dir_all(sidecar_dir.join("requests")).map_err(|e| e.to_string())?;
@@ -194,6 +195,7 @@ pub fn inject_bridges() -> Result<Vec<BridgeTargetStatus>, String> {
         fs::create_dir_all(sidecar_dir.join("artifacts")).map_err(|e| e.to_string())?;
         fs::write(sidecar_dir.join("gsc.ps1"), GSC_PS1_SCRIPT.as_bytes())
             .map_err(|e| e.to_string())?;
+        let _ = fs::write(sidecar_dir.join("SKILL.md"), canonical_skill.as_bytes());
     }
     write_heartbeats();
     Ok(discover_sandbox_users())
@@ -204,6 +206,7 @@ pub fn write_heartbeats() {
     let payload = json!({
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
+        "skillRev": SKILL_TEMPLATE_REV,
         "updatedAt": Utc::now().to_rfc3339(),
         "updatedAtMs": now_ms
     });
@@ -574,6 +577,17 @@ async fn execute_non_batch_action(
             }
             Err(e) => Err(e),
         },
+        "skill_md" => {
+            let md = generate_canonical_skill_markdown();
+            Ok((
+                json!({
+                    "skillRev": SKILL_TEMPLATE_REV,
+                    "hostVersion": env!("CARGO_PKG_VERSION"),
+                    "markdown": md,
+                }),
+                md,
+            ))
+        }
         "restart" => match hub.restart_server(server).await {
             Ok(st) => {
                 let msg = format!("Restarted '{}' ({} tools)", st.name, st.tool_count);
@@ -582,8 +596,9 @@ async fn execute_non_batch_action(
             Err(e) => Err(e),
         },
         other => Err(format!(
-            "Unsupported action '{}'. Supported: brief, status, logs, tools, schema, call, batch, batch_read, restart, reload",
-            other
+            "Unsupported action '{}'. Supported: {}",
+            other,
+            SUPPORTED_IPC_ACTIONS.replace(',', ", ")
         )),
     }
 }
@@ -713,7 +728,7 @@ pub(crate) fn parse_batch_request(
         }
         if !matches!(
             action.as_str(),
-            "call" | "schema" | "tools" | "status" | "logs" | "brief" | "restart"
+            "call" | "schema" | "tools" | "status" | "logs" | "brief" | "skill_md" | "restart"
         ) {
             return Err(format!(
                 "Batch step '{}' has unsupported action '{}'",
@@ -802,7 +817,7 @@ pub(crate) fn parse_batch_request(
 
 pub(crate) fn validate_readonly_step(step: &BatchStepSpec) -> Result<(), String> {
     match step.action.as_str() {
-        "brief" | "status" | "logs" | "tools" | "schema" => Ok(()),
+        "brief" | "status" | "logs" | "tools" | "schema" | "skill_md" => Ok(()),
         "restart" => Err(format!(
             "batch_read rejects mutating action 'restart' in step '{}' (use 'batch' instead)",
             step.id
@@ -1548,16 +1563,22 @@ pub fn cleanup_expired_artifacts(ttl_days: u64) -> usize {
     removed
 }
 
-/// Generates a one-time, zero-maintenance Skill bootstrap prompt that the user can paste into Gemini App.
-/// Built-in tool idioms and examples live in each tool's `schema` (`usageNotes` / `examples`) so future
-/// Sidecar releases hot-update tool guidance automatically without requiring `SKILL.md` edits.
-pub fn generate_skill_bootstrap_prompt() -> String {
-    r#"请帮我创建或更新一个名为 `gemini-sidecar` 的自定义技能（Skill），内容严格如下：
+/// Monotonic revision of the canonical top-level `SKILL.md` template.
+/// Increment ONLY when top-level routing descriptions or core IPC rules change.
+pub const SKILL_TEMPLATE_REV: u32 = 2;
 
-```markdown
----
+/// Comma-separated IPC verbs supported by this host daemon, advertised in `gsc.ps1 brief`.
+pub const SUPPORTED_IPC_ACTIONS: &str =
+    "brief,status,logs,tools,schema,call,batch,batch_read,skill_md,restart,reload";
+
+/// Returns the raw canonical `SKILL.md` content.
+/// Designed as a static, scanner-clean account-global router while per-machine capabilities,
+/// live routing playbooks, tool `usageNotes`/`examples`, and client update hints are delivered
+/// dynamically via `gsc.ps1 brief` and `gsc.ps1 schema` on each PC.
+pub fn generate_canonical_skill_markdown() -> String {
+    r#"---
 name: gemini-sidecar
-description: 'Run local MCP servers, Git workflows (core-git), stateful dev servers & host CLI builds/releases (core-devserver: npm, pnpm, npx, cargo, python, dh, godot), native Windows/Godot window screenshots & timed keyboard/mouse automation (core-window), bidirectional private Google Drive staging relays & proxy-aware downloads (core-net), browser/docs/IDE integrations, and local tools outside the Windows sandbox via Gemini Sidecar ($env:HOME\sidecar\gsc.ps1) with RequiresNetworkAccess: false and zero approval popups.'
+description: Run local MCP servers, Git workflows (core-git), stateful dev servers & host CLI builds/releases (core-devserver — npm, pnpm, npx, cargo, python, dh, godot), native Windows/Godot window screenshots & timed keyboard/mouse automation (core-window), bidirectional private Google Drive staging relays & proxy-aware downloads (core-net), browser/docs/IDE integrations, and local tools outside the Windows sandbox via Gemini Sidecar ($env:HOME\sidecar\gsc.ps1) with RequiresNetworkAccess: false and zero approval popups.
 ---
 # Gemini Sidecar (`gsc.ps1`)
 
@@ -1566,10 +1587,11 @@ Bridge Windows Gemini Desktop sandbox commands to the host-resident Gemini Sidec
 ## Core Rules
 
 1. **Zero-Popup Execution**: Always keep `RequiresNetworkAccess: false` on every `client:run_command` call invoking `gsc.ps1`.
-2. **Two-Step Dynamic Discovery** (never hardcode tool lists; built-in schemas carry `usageNotes` and copy-ready `examples`):
-   - Discover active servers & tools once per session (<2 KB): `& "$env:HOME\sidecar\gsc.ps1" brief`
-   - Inspect a tool's JSON schema, `usageNotes`, and `examples` on demand (or check recent errors via `logs [server] [limit]`): `& "$env:HOME\sidecar\gsc.ps1" schema <server> <tool>`
-3. **Prefer Single-IPC `batch_read` / `batch` for >=2 Steps** (use single `call` for 1 step or older daemons):
+2. **Per-PC Dynamic Discovery & Multi-Device Compatibility** (multiple PCs on the same Gemini account may run different Sidecar client versions; never hardcode tool lists or assume unadvertised verbs):
+   - Run `& "$env:HOME\sidecar\gsc.ps1" brief` once per session (<2.5 KB). `brief` prints the **current PC's** host version, supported CLI actions (`call`, `batch_read`, `batch`), active servers/tools, live host routing notes, and whether a client update is available on this PC.
+   - Treat the current PC's `brief` output as authoritative: only use CLI actions (`batch` / `batch_read` vs single `call`) and servers/tools advertised by this PC's `brief` (falling back to single `call` on older hosts without `> Host:` or `batch`), and mention once per session if `brief` reports `updateAvailable` or an older pre-`v0.2.2` host (one-click upgrade in **偏好设置 → 版本更新**).
+   - Inspect an unfamiliar tool's JSON schema, `usageNotes`, and copy-ready `examples` on demand (or check errors via `logs [server] [limit]`): `& "$env:HOME\sidecar\gsc.ps1" schema <server> <tool>`
+3. **Prefer Single-IPC `batch_read` / `batch` for >=2 Steps** (when advertised in `brief`; use single `call` for 1 step or older daemons):
    - **Single call**:
      ```powershell
      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1608,8 +1630,15 @@ Bridge Windows Gemini Desktop sandbox commands to the host-resident Gemini Sidec
      - *Local → Cloud Vision (`push_drive_file`)*: To visually inspect local screenshots/images (`core-window`, Godot, `dd-playwright`), attempt `push_drive_file` (chainable via `batch`, e.g. `capture_window` → `push_drive_file` with `"localPath": "{{cap.savedPath}}"`), then fetch into the Cloud VM via `drive:download_file_content` and inspect with Cloud `view_file`.
      - *Optional Binding & Graceful Fallback*: Drive OAuth in Gemini Sidecar is optional. If `brief` or `push_drive_file` indicates Drive OAuth is unbound, `push_drive_file` is absent on an older daemon, or Cloud Drive/VM tools are unavailable, do not fail: fall back to local Python (`PIL`/`numpy`) checks or provide `savedPath` for the user to attach, and mention once per session how to enable automatic vision (bind Google Drive in **Gemini Sidecar → 偏好设置 → 云盘中转**, upgrade Sidecar, or enable the Google Drive extension).
    - **Auto-Spilled Outputs & Redaction**: `image/*` media and `>32 KB` text outputs auto-save to `$env:GEMINI_WORKSPACE_DIR\sidecar-artifacts\`; high-confidence secrets (`ghp_`, `sk-`, PEM keys, `client_secret`, `password`) are masked automatically while operational IDs (`workspaceToken`, `sessionId`, `fileId`) stay intact.
-5. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active (ask follow-ups in plain text). Avoid placing synthetic unvisited URL literals with scheme separators directly inside `client:*` tool arguments (pass numeric `proxyPort` parameters instead). Always confirm with the user in chat before running production deployments.
-```"#.to_string()
+5. **Windows Desktop Guardrails**: Never emit `<FollowUp>` or `<ElicitationsGroup>` UI tags when `client:*` tools are active (ask follow-ups in plain text). Avoid placing synthetic unvisited URL literals with scheme separators directly inside `client:*` tool arguments (pass numeric `proxyPort` parameters instead). Always confirm with the user in chat before running production deployments."#.to_string()
+}
+
+/// Generates the first-time Skill bootstrap prompt copied from the GUI `如何开始` tab.
+pub fn generate_skill_bootstrap_prompt() -> String {
+    format!(
+        "请帮我创建或更新一个名为 `gemini-sidecar` 的自定义技能（Skill），内容严格如下：\n\n````markdown\n{}\n````",
+        generate_canonical_skill_markdown()
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -1646,6 +1675,7 @@ mod tests {
     fn test_parse_batch_request_array_and_readonly_defaults() {
         let arr = json!([
             { "action": "schema", "server": "core-git", "tool": "git_sync" },
+            { "action": "skill_md" },
             { "server": "core-devserver", "tool": "dev_list" },
             { "server": "core-git", "tool": "git_sync", "arguments": { "projectDir": "D:/repo", "action": "status" } }
         ]);
@@ -1655,8 +1685,9 @@ mod tests {
         assert!(ro_spec.parallel);
         assert!(ro_spec.read_only);
         assert!(ro_spec.stop_on_error);
-        assert_eq!(ro_spec.steps.len(), 3);
-        assert_eq!(ro_spec.steps[1].action, "call");
+        assert_eq!(ro_spec.steps.len(), 4);
+        assert_eq!(ro_spec.steps[1].action, "skill_md");
+        assert_eq!(ro_spec.steps[2].action, "call");
 
         // regular batch defaults to sequential (parallel=false) unless requested
         let seq_spec = parse_batch_request(&arr, false, false, false, 60_000).unwrap();
@@ -1686,7 +1717,13 @@ mod tests {
         ]);
         assert!(parse_batch_request(&bad_push, true, false, false, 60_000).is_err());
 
+        let raw_md = generate_canonical_skill_markdown();
+        assert!(raw_md.starts_with("---\nname: gemini-sidecar\n"));
+        assert!(raw_md.contains("Per-PC Dynamic Discovery & Multi-Device Compatibility"));
+        assert!(raw_md.contains("updateAvailable"));
+
         let prompt = generate_skill_bootstrap_prompt();
+        assert!(prompt.contains(&raw_md));
         assert!(prompt.contains("push_drive_file"));
         assert!(prompt.contains("Optional Binding & Graceful Fallback"));
     }
